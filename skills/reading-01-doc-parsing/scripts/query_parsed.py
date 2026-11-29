@@ -33,24 +33,45 @@ def query_cells(doc, *, table_id=None, page=None, row=None, column=None, value=N
         if table_id and table_id not in {table["table_id"], table.get("label")}:
             continue
         cells = table.get("cells", [])
-        row_labels = {c["row"]: c["text"] for c in cells if c["col"] == 0}
+        col_paths = table.get("col_paths", [])
+        h_count = int(table.get("header_row_count", 1))
+        if not cells and (table.get("data_rows") or table.get("records")):
+            rows = table.get("data_rows") or [
+                [rec.get(c, "") for c in col_paths] for rec in table.get("records", [])
+            ]
+            t_page = (table.get("pages") or [1])[0]
+            t_bbox = table.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+            cells = []
+            for ri, rvals in enumerate(rows):
+                for ci, val in enumerate(rvals):
+                    cells.append({
+                        "row": h_count + ri,
+                        "col": ci,
+                        "text": str(val) if val is not None else "",
+                        "page": t_page,
+                        "bbox": t_bbox,
+                    })
+        row_labels = {c["row"]: c.get("text", "") for c in cells if c.get("col") == 0}
         groups = {}
         active_group = None
         for cell in sorted(cells, key=lambda c: (c["row"], c["col"])):
             if cell.get("role") == "group_label":
-                active_group = cell["text"]
+                active_group = cell.get("text", "")
             groups[cell["row"]] = active_group
         for cell in cells:
             r, c = cell["row"], cell["col"]
-            if r < table["header_row_count"] or cell.get("role") == "group_label" or not cell["text"]:
+            ctext = cell.get("text", "")
+            if r < h_count or cell.get("role") == "group_label" or not ctext:
                 continue
-            header, label = table["col_paths"][c], row_labels.get(r, "")
-            if ((page and page != cell["page"]) or (row and row.casefold() not in label.casefold())
-                    or (column and column not in header) or (value is not None and value != cell["text"])):
+            if c >= len(col_paths):
+                continue
+            header, label = col_paths[c], row_labels.get(r, "")
+            if ((page and page != cell.get("page")) or (row and row.casefold() not in label.casefold())
+                    or (column and column not in header) or (value is not None and value != ctext)):
                 continue
             hits.append({"table_id": table["table_id"], "table_label": table.get("label"), "row": r, "col": c,
                          "row_label": label, "column_path": header, "group": groups.get(r),
-                         "value": cell["text"], "pdf_page": cell["page"], "bbox": cell["bbox"]})
+                         "value": ctext, "pdf_page": cell.get("page"), "bbox": cell.get("bbox")})
     return {"source_file": doc.get("source_file"), "total_matches": len(hits), "offset": offset,
             "hits": hits[offset:offset + limit]}
 

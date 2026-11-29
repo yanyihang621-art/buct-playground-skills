@@ -34,6 +34,42 @@ except ImportError:
 
 
 ROMAN_MAP = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100}
+MATH_FONT_HINTS = ("cmmi", "cmsy", "cmex", "msam", "msbm", "euex", "eusm", "lasy", "symbol", "stix", "cambriamath", "mtmi")
+
+
+def _filtered_garbled_text(page_dict: Dict[str, Any], raw_text: str) -> str:
+    """Exclude C0 control and TeX math-font PUA delimiter glyphs when body text is healthy."""
+    non_math_parts: List[str] = []
+    math_special_count = 0
+    total_non_math_chars = 0
+    printable_non_math_chars = 0
+    for blk in page_dict.get("blocks", []):
+        if blk.get("type", 0) != 0:
+            continue
+        for ln in blk.get("lines", []):
+            for sp in ln.get("spans", []):
+                txt = sp.get("text", "")
+                if not txt:
+                    continue
+                font_low = str(sp.get("font", "")).lower()
+                if any(k in font_low for k in MATH_FONT_HINTS):
+                    math_special_count += sum(
+                        1 for ch in txt
+                        if (ord(ch) < 32 and ch not in ("\n", "\r", "\t")) or (0xE000 <= ord(ch) <= 0xF8FF)
+                    )
+                    cleaned = "".join(
+                        ch for ch in txt
+                        if (ord(ch) >= 32 or ch in ("\n", "\r", "\t")) and not (0xE000 <= ord(ch) <= 0xF8FF)
+                    )
+                    if cleaned:
+                        non_math_parts.append(cleaned)
+                else:
+                    total_non_math_chars += len(txt)
+                    printable_non_math_chars += sum(1 for ch in txt if ord(ch) >= 32 or ch in ("\n", "\r", "\t"))
+                    non_math_parts.append(txt)
+    if math_special_count > 0 and total_non_math_chars > 0 and (printable_non_math_chars / total_non_math_chars) >= 0.80:
+        return " ".join(non_math_parts)
+    return raw_text
 
 
 def _roman_to_int(s: str) -> Optional[int]:
@@ -292,7 +328,7 @@ def diagnose_pdf(pdf_path: str | Path, max_pages: Optional[int] = None) -> Dict[
                             if 6.0 <= sz <= 18.0:
                                 font_size_weights[sz] += len(stxt)
 
-            garbled = detect_garbled_metrics(raw_text)
+            garbled = detect_garbled_metrics(_filtered_garbled_text(page_dict, raw_text))
 
             if char_count < 25 and img_cov >= 0.25:
                 page_type = "scanned_no_text"

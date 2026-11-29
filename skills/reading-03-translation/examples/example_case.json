@@ -7,7 +7,11 @@
   "output_contract": {
     "required": [
       "case_id",
+      "status",
+      "parse_status",
+      "case_status",
       "bilingual_segments",
+      "verification",
       "artifacts"
     ]
   }

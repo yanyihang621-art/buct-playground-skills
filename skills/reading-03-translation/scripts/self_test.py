@@ -328,6 +328,112 @@ def check_sentence_and_table_coverage(root: Path) -> dict:
     }
 
 
+def check_clean_localization_and_contracts(root: Path) -> Dict[str, bool]:
+    """Verify clean natural Chinese (no placeholders, localized 图/表/节, comma merging) + prepare/finalize + closed contracts."""
+    from zipfile import ZipFile
+    from prepare import run_prepare
+    from read_batch import read_batch
+
+    # 1. Nested DOCX + distractor + external TSV glossary + typed contract (folded from io_regression.py)
+    inputs = root / "io_inputs"
+    nested = inputs / "materials"
+    nested.mkdir(parents=True, exist_ok=True)
+    work = root / "io_work"
+    output = root / "io_output" / "result.json"
+    source = nested / "paper.docx"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Rainfall reshapes coastal sediment.</w:t></w:r></w:p></w:body></w:document>')
+    (inputs / "a_reference.md").write_text("This unrelated reference must stay outside the translation.", encoding="utf-8")
+    (nested / "domain.tsv").write_text("source_term\ttarget_zh\nRainfall\t降雨\n", encoding="utf-8")
+    case = {"case_id": "synthetic-coast", "target_file": "materials/paper.docx", "input_files": [
+            "a_reference.md", {"path": "materials/domain.tsv", "role": "glossary"}],
+            "output_contract": {"type": "object", "required": ["bilingual_segments", "review_note"],
+                                "properties": {"bilingual_segments": {"type": "array"},
+                                               "review_note": {"type": "string"}}}}
+    write_json_atomic(inputs / "case.json", case)
+    plan = run_translation_pipeline(inputs, work, prepare_only=True, ocr_mode="off")
+    original = json.loads(Path(plan["segments_path"]).read_text(encoding="utf-8"))["segments"][0]
+    ov = {"segments": [{"segment_id": original["segment_id"], "target_text": "降雨重塑沿岸沉积物。"}],
+          "contract_values": {"review_note": "逐段核对了降雨与沿岸沉积物之间的关系。"}}
+    write_json_atomic(root / "io_tx.json", ov)
+    res_io = run_translation_pipeline(inputs, work, output, translations_json=root / "io_tx.json")["result"]
+    io_ok = (
+        res_io["status"] == "completed"
+        and res_io["case_id"] == case["case_id"]
+        and res_io["review_note"] == ov["contract_values"]["review_note"]
+        and res_io["bilingual_segments"][0]["source_locator"] == original["source_locator"]
+        and any(e["source_term"] == "Rainfall" and e["target_zh"] == "降雨" for e in res_io["glossary"]["entries"])
+    )
+
+    # 2. Clean Chinese without placeholders + localized Table/Fig/Section + merged commas + closed contract_values override
+    cdir = root / "clean_case"
+    cdir.mkdir(parents=True, exist_ok=True)
+    md_paper = (
+        "# Clean Natural Translation Test\n\n"
+        "## 1 Introduction\n\n"
+        "As shown in Fig. 1 and Table 2, we evaluated 1,000 samples at 0.5 s. "
+        "Section 2 confirms that the model did not diverge.\n\n"
+        "| Method | Score |\n| --- | --- |\n| Baseline | 80.5 |\n"
+    )
+    (cdir / "paper.md").write_text(md_paper, encoding="utf-8")
+    closed_case = {
+        "case_id": "t6-clean-closed",
+        "target_file": "paper.md",
+        "output_contract": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["case_id", "status", "summary", "translation"],
+            "properties": {
+                "case_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["success", "partial", "unable"]},
+                "summary": {"type": "string"},
+                "translation": {"type": "string"},
+            },
+        },
+    }
+    write_json_atomic(cdir / "case.json", closed_case)
+    cw, co = root / "clean_work", root / "clean_out"
+    run_prepare(cdir, cdir / "case.json", cw, co, ocr_mode="off")
+    early = json.loads((co / "result.json").read_text(encoding="utf-8"))
+    assert set(early.keys()) <= {"case_id", "status", "summary", "translation"}
+
+    segs_all = json.loads((cw / "translation" / "segments.json").read_text(encoding="utf-8"))["segments"]
+    batch = read_batch(segs_all, 0, 20)
+    # Numeric table cell "80.5" must be auto_verbatim and skipped by read_batch!
+    assert all(s["source_text"] != "80.5" for s in batch["segments"]), "Numeric cell should skip translatable queue"
+
+    tx_map = {
+        "Clean Natural Translation Test": "清晰自然翻译测试",
+        "1 Introduction": "1 引言",
+        "As shown in Fig. 1": "如图 1 和表 2 所示，我们在 1000 个样本上以 .5 s 进行了评估，第 2 节证实该模型未发生发散。",
+        "Table 1": "表 1",
+        "Method": "方法",
+        "Score": "得分",
+        "Baseline": "基线模型",
+    }
+    draft_rows = []
+    for s in batch["segments"]:
+        zh = next(v for k, v in tx_map.items() if s["source_text"].startswith(k))
+        draft_rows.append({"segment_id": s["segment_id"], "target_text": zh})
+    write_json_atomic(cw / "drafts" / "001.json", {
+        "segments": draft_rows,
+        "contract_values": {"summary": "自定义摘要：完成 1 引言及表 1 翻译。"},
+    })
+    final_out = run_translation_pipeline(cdir, cw, co / "result.json", case_path=cdir / "case.json", translations_json=cw / "drafts")
+    pub = json.loads((co / "result.json").read_text(encoding="utf-8"))
+    return {
+        "io_regression_passed": io_ok,
+        "numeric_cell_compacted": all(s["source_text"] != "80.5" for s in batch["segments"]),
+        "numeric_cell_preserved_in_table": final_out["bilingual"]["tables_bilingual"][0]["rows_zh"] == [["基线模型", "80.5"]],
+        "localized_crossref_and_merged_clauses_passed": final_out["qa_report"]["passed"] is True,
+        "closed_schema_and_contract_values_override": (
+            set(pub.keys()) == {"case_id", "status", "summary", "translation"}
+            and pub["status"] == "success"
+            and pub["summary"] == "自定义摘要：完成 1 引言及表 1 翻译。"
+        ),
+    }
+
+
 def _compare_vs_baseline(t1_out: Dict[str, Any]) -> Dict[str, Any]:
     segments, glossary = t1_out["segments"], t1_out["glossary"]
     # Use exactly the same source segments and glossary, with an explicit source-copy control.
@@ -384,10 +490,15 @@ def main() -> int:
 
     semantic = check_semantic_faults()
     coverage = check_sentence_and_table_coverage(out_root / "t5")
+    clean_loc = check_clean_localization_and_contracts(out_root / "t6")
     summary: Dict[str, Any] = {
         "semantic_regressions": semantic,
         "sentence_and_table_regressions": coverage,
-        "all_passed": bool(t1_pass and t2_pass and t3_pass and t4a_pass and t4b_pass and all(semantic.values()) and all(coverage.values())),
+        "clean_localization_and_contracts": clean_loc,
+        "all_passed": bool(
+            t1_pass and t2_pass and t3_pass and t4a_pass and t4b_pass
+            and all(semantic.values()) and all(coverage.values()) and all(clean_loc.values())
+        ),
         "suites": {
             "t1_bilingual_catalysis": {
                 "passed": t1_pass,

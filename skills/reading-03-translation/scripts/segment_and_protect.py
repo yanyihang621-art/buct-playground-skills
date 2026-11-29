@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Segment document.json in reading order and deterministically mask protected tokens."""
+"""Segment document.json in reading order, compact non-translatable units, and attach must_preserve metadata."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from pdf_utils import write_json_atomic
 
-# Ordered masking patterns (non-overlapping left-to-right scan)
 DISPLAY_EQ_RE = re.compile(r"\$\$[^$]+\$\$")
 INLINE_EQ_RE = re.compile(r"\$[^$\n]+\$")
 NUMERIC_CIT_RE = re.compile(r"\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]")
@@ -24,13 +23,13 @@ AUTHOR_CIT_RE = re.compile(
     r"\([A-Z][A-Za-z\-]+(?:\s+(?:et\s+al\.|and\s+[A-Z][A-Za-z\-]+))?(?:,\s*\d{4}[a-z]?)(?:;\s*[A-Z][A-Za-z\-]+(?:\s+(?:et\s+al\.|and\s+[A-Z][A-Za-z\-]+))?,\s*\d{4}[a-z]?)*\)"
 )
 CROSS_REF_RE = re.compile(
-    r"\b(?:Figs?\.|Figures?|Tables?|Tabs?\.|Eqs?\.|Equations?|Sections?|Schemes?)\s*\(?\d+(?:\.\d+)*[a-zA-Z]?\)?"
+    r"\b(Figs?\.|Figures?|Tables?|Tabs?\.|Eqs?\.|Equations?|Sections?|Secs?\.|Schemes?)\s*\(?(\d+(?:\.\d+)*[a-zA-Z]?)\)?"
 )
 UNIT_EXPR = (
     r"(?:mA/cm2|(?:m|k|M|G|T)?Hz|(?:n|µ|μ|m|k|M|G)?W|(?:μ|µ|m|k|M)?J|(?:n|µ|μ|m|k)?A|(?:m|µ|μ|k)?Ω|dB|°F|%|wt%|mol%|vol%|at%|°C|K|MPa|kPa|Pa|bar|atm|mL/min|mL|L|µL|uL|mg|g|kg|mmol|mol|"
     r"h\^-1|s\^-1|h|min|ms|s|nm|μm|um|mm|cm|m|eV|kJ/mol|kJ|kcal/mol|mA|V|mV|ppm|ppb)"
 )
-NUMBER = r"[+\-−]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-−]?\d+)?"
+NUMBER = r"[+\-−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-−]?\d+)?"
 NUM_UNIT_RE = re.compile(
     rf"(?<![A-Za-z0-9_])(?:[±~<>≤≥]\s*)?{NUMBER}(?:\s*[×x]\s*10\^?[−\-]?\d+)?(?:\s*±\s*{NUMBER})?\s*{UNIT_EXPR}(?![A-Za-z0-9_])"
 )
@@ -38,6 +37,8 @@ STANDALONE_NUMBER_RE = re.compile(rf"(?<![A-Za-z0-9_.]){NUMBER}(?![A-Za-z0-9_]|\
 
 SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+(?=[A-Z0-9(\[$"“])')
 ABBREVIATION_WORD = re.compile(r"\b(?:figs?|eqs?|tabs?|refs?|secs?|dr|prof|vs|i\.e|e\.g|et al)\.$", re.I)
+VERBATIM_ROLES = {"authors", "affiliation", "reference", "equation"}
+TRANSLATABLE_LOWER_WORD_RE = re.compile(r"\b[A-Z]?[a-z]{3,}\b")
 
 
 def sentence_spans(text: str) -> list[tuple[int, int]]:
@@ -55,6 +56,38 @@ def sentence_spans(text: str) -> list[tuple[int, int]]:
     if start < len(text):
         spans.append((start, len(text)))
     return spans
+
+
+def _crossref_kind(prefix: str) -> str:
+    low = prefix.lower().rstrip(".")
+    if low.startswith("fig"):
+        return "figure"
+    if low.startswith("tab"):
+        return "table"
+    if low.startswith("eq"):
+        return "equation"
+    if low.startswith("sec"):
+        return "section"
+    if low.startswith("scheme"):
+        return "scheme"
+    return "ref"
+
+
+def extract_must_preserve(text: str) -> Dict[str, Any]:
+    """Extract equations, citations, cross-references, and numbers+units to preserve without forcing placeholder syntax."""
+    formulas = DISPLAY_EQ_RE.findall(text) + INLINE_EQ_RE.findall(text)
+    citations = NUMERIC_CIT_RE.findall(text) + AUTHOR_CIT_RE.findall(text)
+    cross_refs = [
+        {"kind": _crossref_kind(m.group(1)), "num": m.group(2), "raw": m.group(0)}
+        for m in CROSS_REF_RE.finditer(text)
+    ]
+    nums_units = [m.group(0).strip() for m in NUM_UNIT_RE.finditer(text)]
+    return {
+        "formulas": formulas,
+        "citations": citations,
+        "cross_refs": cross_refs,
+        "numbers_units": nums_units,
+    }
 
 
 def mask_protected_tokens(text: str) -> Tuple[str, Dict[str, str]]:
@@ -97,6 +130,36 @@ def mask_protected_tokens(text: str) -> Tuple[str, Dict[str, str]]:
     return "".join(out_parts), tokens
 
 
+def is_translatable_table_cell(text: str) -> bool:
+    """Return True if a table cell contains prose/descriptive words needing translation rather than pure numbers/codes."""
+    s = text.strip()
+    if not s:
+        return False
+    # Strip unit suffixes and math/numeric punctuation before checking for prose words
+    cleaned = NUM_UNIT_RE.sub(" ", s)
+    cleaned = INLINE_EQ_RE.sub(" ", cleaned)
+    if TRANSLATABLE_LOWER_WORD_RE.search(cleaned):
+        return True
+    # Multi-word capitalized phrases (e.g., "Top Leaderboard Systems") are translatable even in title case
+    if len(re.findall(r"\b[A-Za-z]{3,}\b", cleaned)) >= 2:
+        return True
+    # Known single-word English table labels in Title Case
+    if re.fullmatch(r"(?:Model|Method|System|Metric|Task|Dataset|Score|Result|Average|Total|Human|Published|Ours|Source|Target|Catalyst|Temperature|Selectivity|Site|Observation|Parameter|Condition|Value|Unit)", s, re.I):
+        return True
+    return False
+
+
+def _is_auto_verbatim(role: str, masked_text: str, source_text: str) -> bool:
+    if role in VERBATIM_ROLES:
+        return True
+    stripped = re.sub(r"__(?:EQ|CIT|REF|NUM)_\d+__", "", masked_text).strip(" .()[]-–—,;:/*")
+    if not stripped:
+        return True
+    if not re.search(r"[A-Za-z\u3400-\u9fff]{2,}", stripped):
+        return True
+    return False
+
+
 def _merge_broken_english(parts: List[str]) -> str:
     merged = ""
     for p in parts:
@@ -112,7 +175,7 @@ def _merge_broken_english(parts: List[str]) -> str:
     return merged
 
 
-def _split_long_paragraph(text: str, max_chars: int = 420) -> List[str]:
+def _split_long_paragraph(text: str, max_chars: int = 1400) -> List[str]:
     if len(text) <= max_chars:
         return [text]
     sents = [text[a:b] for a, b in sentence_spans(text)]
@@ -134,7 +197,7 @@ def _split_long_paragraph(text: str, max_chars: int = 420) -> List[str]:
     return chunks
 
 
-def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str, Any]:
+def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[str, Any]:
     """Convert document.json blocks & tables into ordered 1-to-1 translation segments."""
     doc_status = doc_data.get("status", "completed")
     source_file = doc_data.get("source_file", "")
@@ -142,10 +205,11 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str
 
     if doc_status == "refused":
         return {
-            "schema_version": "reading-03-segments/v1",
+            "schema_version": "reading-03-segments/v2",
             "source_file": source_file,
             "doc_status": "refused",
             "segment_count": 0,
+            "translatable_count": 0,
             "segments": [],
             "tables_to_translate": [],
             "uncertainties": uncertainties,
@@ -162,7 +226,7 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str
         if bid in consumed_continuations:
             continue
         role = str(blk.get("role", "body"))
-        if role == "table_ref":
+        if role in ("table_ref", "figure_text", "publication_notice"):
             continue
 
         text_parts = [str(blk.get("structured_text") or blk.get("text") or "")]
@@ -182,7 +246,6 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str
         if not full_text:
             continue
 
-        # Determine whether sub-segmentation is appropriate
         if role in ("body", "abstract") and len(full_text) > max_chars:
             sub_chunks = _split_long_paragraph(full_text, max_chars=max_chars)
         else:
@@ -193,11 +256,12 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str
             suffix = f"_s{sub_idx}" if len(sub_chunks) > 1 else ""
             seg_id = f"seg_{seg_counter:04d}_{bid}{suffix}"
             masked, tokens = mask_protected_tokens(chunk)
+            must_preserve = extract_must_preserve(chunk)
             segments.append(
                 {
                     "segment_id": seg_id,
                     "block_id": bid,
-                    "page": int(blk.get("page", 1)),
+                    "page": int(blk.get("page") or 1),
                     "bbox": blk.get("bbox"),
                     "source_blocks": [
                         {"block_id": b.get("block_id"), "page": b.get("page"), "bbox": b.get("bbox"),
@@ -211,13 +275,14 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str
                     "source_text": chunk,
                     "masked_text": masked,
                     "protected_tokens": tokens,
+                    "must_preserve": must_preserve,
+                    "auto_verbatim": _is_auto_verbatim(role, masked, chunk),
                 }
             )
 
-    # Tables metadata to translate captions/headers/notes
     tables_out: List[Dict[str, Any]] = []
+
     def table_segment(text: str, role: str, table: Dict[str, Any], index: int, cell=None) -> str:
-        # Reuse a caption when the parser exposes it in both the block and table views.
         tid = table["table_id"]
         pages = table.get("pages") or [1]
         if role == "table_caption":
@@ -231,10 +296,19 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str
         if cell:
             locator.update(cell)
         segments.append({
-            "segment_id": sid, "block_id": tid, "page": locator.get("pdf_page") or pages[0], "table_id": tid, "role": role,
-            "source_locator": locator, "section_path": table.get("section_path", []),
-            "reading_order": len(segments) + 1, "source_text": text, "masked_text": masked,
+            "segment_id": sid,
+            "block_id": tid,
+            "page": locator.get("pdf_page") or pages[0],
+            "table_id": tid,
+            "role": role,
+            "source_locator": locator,
+            "section_path": table.get("section_path", []),
+            "reading_order": len(segments) + 1,
+            "source_text": text,
+            "masked_text": masked,
             "protected_tokens": tokens,
+            "must_preserve": extract_must_preserve(text),
+            "auto_verbatim": _is_auto_verbatim(role, masked, text),
         })
         return sid
 
@@ -245,8 +319,6 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str
             "columns": [table_segment(str(col), "table_column", tab, i) for i, col in enumerate(tab.get("col_paths", []), 1)],
             "notes": [table_segment(str(note), "table_note", tab, i) for i, note in enumerate(tab.get("notes", []), 1)],
         }
-        # Use ordered cells so identical column names do not erase data. Retain
-        # blank/merged positions and read PDF cell-specific geometry where available.
         header_count = tab.get("header_row_count", 1)
         grid = tab.get("data_rows")
         if grid is None:
@@ -257,7 +329,7 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str
             row_ids = []
             for ci, value in enumerate(values):
                 text = str(value).strip() if value is not None else ""
-                if not text:
+                if not text or not is_translatable_table_cell(text):
                     row_ids.append(None)
                     continue
                 cell = {"row": header_count + ri + 1, "column": ci + 1}
@@ -285,19 +357,20 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 420) -> Dict[str
             }
         )
 
-    # Put the completed table back where its placeholder appeared in the original
-    # reading order. Stable sorting keeps rows, columns and split prose in order.
     position = {b["block_id"]: i for i, b in enumerate(blocks) if b.get("block_id")}
     position.update({b["table_id"]: i for i, b in enumerate(blocks)
                      if b.get("role") == "table_ref" and b.get("table_id")})
     segments.sort(key=lambda s: position.get(s["block_id"], len(blocks)))
     for i, segment in enumerate(segments, 1):
         segment["reading_order"] = i
+
+    translatable_count = sum(1 for s in segments if not s.get("auto_verbatim"))
     return {
-        "schema_version": "reading-03-segments/v1",
+        "schema_version": "reading-03-segments/v2",
         "source_file": source_file,
         "doc_status": doc_status,
         "segment_count": len(segments),
+        "translatable_count": translatable_count,
         "segments": segments,
         "tables_to_translate": tables_out,
         "uncertainties": uncertainties,
@@ -341,12 +414,22 @@ def select_scope(segments: Dict[str, Any], case: Dict[str, Any]) -> Dict[str, An
         pages = {int(loc["pdf_page"]) for loc in locs if loc.get("pdf_page") is not None}
         if page_range and not any(page_range[0] <= p <= page_range[1] for p in pages):
             continue
+        sec_vals = list(seg.get("section_path", []))
+        if seg.get("role") == "abstract" and "abstract" not in [s.casefold() for s in sec_vals]:
+            sec_vals.append("Abstract")
         attributes = {
             "segment_ids": [seg["segment_id"]], "block_ids": blocks,
             "paragraph_ids": [v for loc in locs for v in (loc.get("paragraph_id"), loc.get("docx_paragraph"))],
-            "pages": pages, "sections": seg.get("section_path", []),
+            "pages": pages, "sections": sec_vals,
         }
-        matches = {key: requested[key] & as_set(list(attributes[key])) for key in requested}
+        matches = {}
+        for key in requested:
+            if key == "sections":
+                sec_lower = [str(x).strip().casefold() for x in attributes["sections"] if x]
+                hit_req = {r for r in requested["sections"] if any(r == s or r in s for s in sec_lower)}
+                matches[key] = hit_req
+            else:
+                matches[key] = requested[key] & as_set(list(attributes[key]))
         if all(matches.values()):
             selected.append(seg)
             for key in matches:
@@ -363,27 +446,36 @@ def select_scope(segments: Dict[str, Any], case: Dict[str, Any]) -> Dict[str, An
     for table in segments.get("tables_to_translate", []):
         tx = table.get("translation_ids", {})
         members = [tx.get("caption"), *tx.get("columns", []), *tx.get("notes", []),
-                   *(sid for row in tx.get("rows", []) for sid in row)]
+                   *(sid for row in tx.get("rows", []) for sid in row if sid)]
         if any(sid in ids for sid in members):
             tables.append(table)
     doc_status = segments["doc_status"]
     if len(issues) > len(segments.get("uncertainties", [])) and doc_status != "refused":
         doc_status = "partial"
-    return {**segments, "doc_status": doc_status, "segments": selected, "segment_count": len(selected),
-            "tables_to_translate": tables, "translation_scope": scope, "uncertainties": issues}
+    translatable_count = sum(1 for s in selected if not s.get("auto_verbatim"))
+    return {
+        **segments,
+        "doc_status": doc_status,
+        "segments": selected,
+        "segment_count": len(selected),
+        "translatable_count": translatable_count,
+        "tables_to_translate": tables,
+        "translation_scope": scope,
+        "uncertainties": issues,
+    }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Segment document.json and mask protected tokens.")
+    parser = argparse.ArgumentParser(description="Segment document.json and attach must_preserve metadata.")
     parser.add_argument("--doc", required=True, help="Path to parsed document.json")
     parser.add_argument("--out", required=True, help="Output segments.json path")
-    parser.add_argument("--max-chars", type=int, default=420, help="Split paragraphs longer than N chars at sentence boundaries")
+    parser.add_argument("--max-chars", type=int, default=1400, help="Split paragraphs longer than N chars at sentence boundaries")
     args = parser.parse_args()
 
     doc_data = json.loads(Path(args.doc).read_text(encoding="utf-8"))
     res = segment_document(doc_data, max_chars=args.max_chars)
     write_json_atomic(Path(args.out), res)
-    print(json.dumps({"doc_status": res["doc_status"], "segment_count": res["segment_count"]}, ensure_ascii=False))
+    print(json.dumps({"doc_status": res["doc_status"], "segment_count": res["segment_count"], "translatable_count": res["translatable_count"]}, ensure_ascii=False))
     return 0
 
 

@@ -16,18 +16,19 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from pdf_utils import write_json_atomic, write_text_lf
-from segment_and_protect import sentence_spans
-
-VERBATIM_ROLES = {"authors", "affiliation", "reference", "equation"}
+from segment_and_protect import VERBATIM_ROLES, sentence_spans
 
 HAN_RE = re.compile(r"[\u3400-\u9fff]")
 LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'-]*")
-SENTENCE_BREAK = re.compile(r"(?<=[.!?;])\s+|[。！？；]")
+SENTENCE_BREAK = re.compile(r"(?<!et al)(?<!e\.g)(?<!i\.e)(?<=[.!?])\s+|[。！？]")
+_PLACEHOLDER_OR_CITE_RE = re.compile(
+    r"__(?:EQ|CIT|REF|NUM)_\d+__|\([^()]{0,240}\b(?:19|20)\d{2}[a-z]?\b[^()]{0,240}\)|https?://\S+"
+)
 
 
 def verbatim_allowed(seg: Dict[str, Any], glossary_entries: List[Dict[str, Any]]) -> bool:
     """Identify source-only material such as references, bare formulae or locked identifiers."""
-    if seg.get("role") in VERBATIM_ROLES:
+    if seg.get("auto_verbatim") or seg.get("role") in VERBATIM_ROLES:
         return True
     text = seg.get("masked_text", seg.get("source_text", ""))
     text = re.sub(r"__(?:EQ|CIT|REF|NUM)_\d+__", "", text)
@@ -39,19 +40,31 @@ def verbatim_allowed(seg: Dict[str, Any], glossary_entries: List[Dict[str, Any]]
     if not LATIN_WORD_RE.search(text):
         return True
     single = text.strip(" .()[]")
-    # A lone acronym, chemical identifier or algebraic variable may remain source-only.
     return bool(re.fullmatch(r"[A-Z]{1,5}\d*|(?:[A-Z][a-z]?\d*){2,}|(?:[A-Z][a-z]?\d*)+(?:[-/](?:[A-Z][a-z]?\d*)+)+|[a-zA-Z](?:[_^]\w+)?", single))
 
 
-def copied_prose(seg: Dict[str, Any], target: str, glossary_entries: List[Dict[str, Any]]) -> bool:
+def copied_prose(
+    seg: Dict[str, Any],
+    target: str,
+    glossary_entries: List[Dict[str, Any]],
+    target_lang: str = "zh-CN",
+) -> bool:
     if verbatim_allowed(seg, glossary_entries):
+        return False
+    if target_lang.lower().startswith("en"):
+        if not re.search(r"[A-Za-z]{2,}", target):
+            return True
+        if HAN_RE.search(seg.get("source_text", "")) and len(HAN_RE.findall(target)) >= 6:
+            return True
         return False
     if not HAN_RE.search(target):
         return True
-    normalized = " ".join(target.casefold().split())
-    for part in SENTENCE_BREAK.split(seg["source_text"]):
-        sentence = part.strip(" .!?;").casefold()
-        if len(LATIN_WORD_RE.findall(sentence)) >= 4 and " ".join(sentence.split()) in normalized:
+    normalized = " ".join(_PLACEHOLDER_OR_CITE_RE.sub(" ", target).casefold().split())
+    masked_src = seg.get("masked_text") or seg["source_text"]
+    cleaned_src = _PLACEHOLDER_OR_CITE_RE.sub(" ", masked_src)
+    for part in SENTENCE_BREAK.split(cleaned_src):
+        sentence = " ".join(part.strip(" .!?;").casefold().split())
+        if len(LATIN_WORD_RE.findall(sentence)) >= 4 and sentence in normalized:
             return True
     return False
 
@@ -144,11 +157,11 @@ def _render_bilingual_markdown(doc: Dict[str, Any]) -> str:
     entries = doc.get("glossary", {}).get("entries", [])
     if entries:
         lines.append("## 锁定术语表 (Locked Terminology Glossary)")
-        lines.append("| Term ID | 原文术语 (EN) | 锁定译名 (ZH) | 状态 | 首次出现 |")
+        lines.append("| Term ID | 原文术语 | 锁定译名 | 状态 | 首次出现 |")
         lines.append("|---|---|---|---|---|")
         for e in entries:
             fs = e.get("first_seen") or {}
-            loc = str(fs.get('block_id', ''))
+            loc = str(fs.get("block_id", ""))
             lines.append(f"| `{e['term_id']}` | {e['source_term']} | {e['target_zh']} | `{e['status']}` | {loc} |")
         lines.append("")
 
@@ -157,8 +170,8 @@ def _render_bilingual_markdown(doc: Dict[str, Any]) -> str:
     for seg in doc.get("segments", []):
         anchor = f"[`{seg['segment_id']}` | {_location(seg)} | `{seg['role']}` | `{seg['status']}`]"
         lines.append(f"### {anchor}")
-        lines.append(f"- **EN:** {seg['source_text']}")
-        lines.append(f"- **ZH:** {seg['target_text']}")
+        lines.append(f"- **SRC:** {seg['source_text']}")
+        lines.append(f"- **TGT:** {seg['target_text']}")
         if seg.get("rationale"):
             lines.append(f"- *说明:* {seg['rationale']}")
         lines.append("")
@@ -167,10 +180,10 @@ def _render_bilingual_markdown(doc: Dict[str, Any]) -> str:
         lines.append("## 表格双语对照")
         for t in doc["tables_bilingual"]:
             lines.append(f"### {t['table_id']} | Status: `{t['status']}`")
-            lines.append(f"- **EN Caption:** {t['caption_en']}")
-            lines.append(f"- **ZH Caption:** {t['caption_zh']}")
+            lines.append(f"- **SRC Caption:** {t['caption_en']}")
+            lines.append(f"- **TGT Caption:** {t['caption_zh']}")
             if t.get("col_paths_en"):
-                lines.append(f"- **Columns EN -> ZH:** `{' | '.join(t['col_paths_en'])}` -> `{' | '.join(t['col_paths_zh'])}`")
+                lines.append(f"- **Columns SRC -> TGT:** `{' | '.join(t['col_paths_en'])}` -> `{' | '.join(t['col_paths_zh'])}`")
             lines.append("")
 
             if t.get("col_paths_zh") and t.get("rows_zh"):
@@ -199,7 +212,7 @@ def _render_bilingual_html(doc: Dict[str, Any]) -> str:
         "th{background:#f3f4f6;}td:first-child{width:170px;background:#fafafa;}</style>"
         f"</head><body><h1>{title}</h1>"
         f"<p>Status: <code>{html_lib.escape(doc['status'])}</code> | Segments: {len(doc['segments'])}</p>"
-        "<table><thead><tr><th>Anchor</th><th>Source (EN)</th><th>Translation (ZH)</th></tr></thead>"
+        "<table><thead><tr><th>Anchor</th><th>Source</th><th>Translation</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table></body></html>\n"
     )
 
@@ -246,6 +259,8 @@ def apply_translations(
     glossary_data: Dict[str, Any],
     translations_override: Optional[Dict[str, Any]] = None,
     seed_path: Optional[Path] = None,
+    source_lang: str = "en",
+    target_lang: str = "zh-CN",
 ) -> Dict[str, Any]:
     """Assemble bilingual_doc.json with locked terms, restored tokens, and uncertainty status."""
     glossary_entries = glossary_data.get("entries", [])
@@ -263,7 +278,7 @@ def apply_translations(
                     overrides[key] = item
         else:
             for k, v in translations_override.items():
-                if k not in ("contract_values", "glossary_additions"):
+                if k not in ("contract_values", "glossary_additions", "fields"):
                     overrides[str(k)] = v if isinstance(v, dict) else {"target_text": v}
 
     unknown = set(overrides) - {seg["segment_id"] for seg in segments_data.get("segments", [])}
@@ -301,10 +316,10 @@ def apply_translations(
         if verbatim_allowed(seg, glossary_entries) and not tgt:
             tgt, seg_status = src, "verbatim"
             rationale = "原样保留文献标识、公式或无需转译的内容。"
-        elif not tgt or copied_prose(seg, tgt, glossary_entries):
+        elif not tgt or copied_prose(seg, tgt, glossary_entries, target_lang=target_lang):
             reason = "missing_translation" if not tgt else "copied_source"
             tgt, seg_status = "", "untranslatable"
-            rationale = "此段缺少可用中文译文，保留原文供补译。"
+            rationale = "此段缺少可用译文，保留原文供补译。"
             uncertainties.append({"code": reason, "segment_id": sid, "pages": [seg["page"]], "message": rationale})
         elif ov.get("uncertain"):
             seg_status = "uncertain"
@@ -328,6 +343,7 @@ def apply_translations(
                 "target_text": tgt,
                 "rationale": rationale,
                 "protected_tokens": tokens,
+                "must_preserve": seg.get("must_preserve", {}),
                 "locked_terms_used": locked_used,
                 "status": seg_status,
                 "source_blocks": seg.get("source_blocks", []),
@@ -341,13 +357,26 @@ def apply_translations(
     tables_bi = []
     for table in segments_data.get("tables_to_translate", []):
         ids = table.get("translation_ids", {})
+        rows_en = table.get("rows_en", [])
+        rows_zh: List[List[str]] = []
+        for ri, row_ids in enumerate(ids.get("rows", [])):
+            row_vals: List[str] = []
+            en_row = rows_en[ri] if ri < len(rows_en) else []
+            for ci, sid in enumerate(row_ids):
+                if sid is not None:
+                    row_vals.append(by_id.get(sid, ""))
+                else:
+                    # Preserve numeric/symbol/code cells verbatim
+                    raw_val = en_row[ci] if ci < len(en_row) and en_row[ci] is not None else ""
+                    row_vals.append(str(raw_val).strip())
+            rows_zh.append(row_vals)
         tables_bi.append({
             **table,
             "caption_en": table.get("caption") or table.get("label") or "",
             "caption_zh": by_id.get(ids.get("caption"), ""),
             "col_paths_en": table.get("col_paths", []),
             "col_paths_zh": [by_id.get(sid, "") for sid in ids.get("columns", [])],
-            "rows_zh": [[by_id.get(sid, "") for sid in row] for row in ids.get("rows", [])],
+            "rows_zh": rows_zh,
             "notes_zh": [by_id.get(sid, "") for sid in ids.get("notes", [])],
         })
     has_unextracted_table = any(t.get("is_image_table") or t.get("status") not in ("extracted", "ok") for t in tables_bi)
@@ -365,11 +394,11 @@ def apply_translations(
         final_status = "completed"
 
     return {
-        "schema_version": "reading-03-translation/v1",
+        "schema_version": "reading-03-translation/v2",
         "status": final_status,
         "source_file": segments_data.get("source_file", ""),
-        "source_lang": "en",
-        "target_lang": "zh-CN",
+        "source_lang": source_lang,
+        "target_lang": target_lang,
         "title_en": title_en,
         "title_zh": title_zh,
         "glossary": glossary_data,

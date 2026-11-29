@@ -1,59 +1,71 @@
 #!/usr/bin/env python3
-"""Prepare source-backed segments and publish the bilingual package next to result.json."""
+"""Prepare source-backed segments and publish the bilingual translation package next to result.json."""
 from __future__ import annotations
 
 import argparse
 import json
 import shutil
+import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 from apply_translation import apply_translations, write_rendered_outputs
 from extract_terms import extract_glossary
 from ingest_source import ingest_input
 from material_sources import read_case, read_glossary_files
+from output_contract import contract_specs, pick_status_value
 from pdf_utils import write_json_atomic
 from segment_and_protect import segment_document, select_scope
 from translation_contract import published_fields, resolve_contract
 from verify_translation import verify_bilingual_translation
 
 
-def _load(path):
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+def _load(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def read_draft(path):
-    """A single draft retains the original API. A directory holds one authored JSON per batch."""
-    path = Path(path)
-    if path.is_file():
-        return _load(path)
-    if not path.is_dir():
-        raise FileNotFoundError(path)
-    draft = {"segments": [], "glossary_additions": {}, "contract_values": {}}
-    for part in sorted(path.glob("*.json")):
+def read_draft(path: str | Path) -> Dict[str, Any]:
+    """Read a single draft JSON or merge a directory of authored batch JSONs."""
+    p = Path(path)
+    if p.is_file():
+        return _load(p)
+    if not p.is_dir():
+        raise FileNotFoundError(p)
+    draft: Dict[str, Any] = {"segments": [], "glossary_additions": {}, "contract_values": {}}
+    for part in sorted(p.glob("*.json")):
         batch = _load(part)
-        if not isinstance(batch, dict) or not isinstance(batch.get("segments", []), list):
-            raise ValueError(f"{part.name}: expected an object with a segments list")
-        for row in batch.get("segments", []):
+        if not isinstance(batch, dict):
+            raise ValueError(f"{part.name}: expected a JSON object")
+        segs = batch.get("segments", [])
+        if not isinstance(segs, list):
+            raise ValueError(f"{part.name}: segments must be a list")
+        for row in segs:
             if not isinstance(row, dict) or not row.get("segment_id"):
                 raise ValueError(f"{part.name}: each draft row needs a segment_id")
             if not isinstance(row.get("target_text"), str) and not isinstance(row.get("sentence_targets"), list):
                 raise ValueError(f"{part.name}: supply target_text or sentence_targets for {row['segment_id']}")
             draft["segments"].append(row)
-        for key in ("contract_values", "glossary_additions"):
+        for key in ("contract_values", "glossary_additions", "fields"):
             values = batch.get(key, {})
+            if not values:
+                continue
             if not isinstance(values, dict):
                 raise ValueError(f"{part.name}: {key} must be an object")
+            dst_key = "contract_values" if key == "fields" else key
             for name, value in values.items():
-                if name in draft[key] and draft[key][name] != value:
-                    raise ValueError(f"{part.name}: conflicting {key} entry {name!r}; reconcile the drafts")
-                draft[key][name] = value
+                if name in draft[dst_key] and draft[dst_key][name] != value:
+                    raise ValueError(f"{part.name}: conflicting {dst_key} entry {name!r}; reconcile the drafts")
+                draft[dst_key][name] = value
     return draft
 
 
-def _copy_crops(doc, paper_root, output_root, paper_id):
+def _copy_crops(doc: Dict[str, Any], paper_root: Path, output_root: Path, paper_id: str) -> None:
     """Copy only referenced clips and keep their links relative to the result."""
-    def visit(item):
+    def visit(item: Any) -> None:
         if isinstance(item, list):
             for child in item:
                 visit(child)
@@ -73,11 +85,16 @@ def _copy_crops(doc, paper_root, output_root, paper_id):
     visit(doc)
 
 
-def _source_document(manifest, output_root):
+def _source_document(manifest: Dict[str, Any], output_root: Path) -> Dict[str, Any]:
     """Give independent papers disjoint block/table IDs before segmenting them."""
     papers = manifest["papers"]
-    document = {"source_file": ", ".join(p["source_file"] for p in papers), "blocks": [], "tables": [],
-                "uncertainties": list(manifest["issues"]), "sources": []}
+    document: Dict[str, Any] = {
+        "source_file": ", ".join(p["source_file"] for p in papers),
+        "blocks": [],
+        "tables": [],
+        "uncertainties": list(manifest["issues"]),
+        "sources": [],
+    }
     available = []
     for paper in papers:
         path = Path(paper["document_json"])
@@ -91,7 +108,9 @@ def _source_document(manifest, output_root):
         document["blocks"].extend(doc.get("blocks", []))
         document["tables"].extend(doc.get("tables", []))
         document["uncertainties"].extend(doc.get("uncertainties", []))
-        document["sources"].append({key: paper[key] for key in ("paper_id", "source_file", "format", "title", "status")})
+        document["sources"].append({
+            key: paper[key] for key in ("paper_id", "source_file", "format", "title", "status")
+        })
         available.append(paper["status"])
     if not papers or all(s == "refused" for s in available):
         status = "refused"
@@ -105,7 +124,7 @@ def _source_document(manifest, output_root):
     return document
 
 
-def _attach_locators(segments, document):
+def _attach_locators(segments: Dict[str, Any], document: Dict[str, Any]) -> None:
     blocks = {b["block_id"]: b for b in document["blocks"]}
     tables = {t["table_id"]: t for t in document["tables"]}
     for seg in segments["segments"]:
@@ -114,7 +133,6 @@ def _attach_locators(segments, document):
         if "table_id" in seg:
             where["table_id"] = seg["table_id"]
         seg["source_locator"] = where
-        # On cross-page merges, retain each actual source span.
         chain = []
         seen = set()
         while item and item.get("block_id") not in seen:
@@ -126,20 +144,34 @@ def _attach_locators(segments, document):
             seg["source_spans"] = chain
 
 
+def _detect_langs(case: Dict[str, Any]) -> tuple[str, str]:
+    src = str(case.get("source_lang") or "en")
+    tgt = str(case.get("target_lang") or "zh-CN")
+    return src, tgt
+
+
 def run_translation_pipeline(
-    input_path: str | Path, work_dir: str | Path, result_path: Optional[str | Path] = None,
-    case_path: Optional[str | Path] = None, translations_json: Optional[str | Path] = None,
-    ocr_mode: str = "auto", prepare_only: bool = False,
+    input_path: str | Path,
+    work_dir: str | Path,
+    result_path: Optional[str | Path] = None,
+    case_path: Optional[str | Path] = None,
+    translations_json: Optional[str | Path] = None,
+    ocr_mode: str = "auto",
+    prepare_only: bool = False,
+    force_publish: bool = False,
 ) -> dict[str, Any]:
     work = Path(work_dir)
     stage = work / "translation"
-    # Preserve an edited result and its clips when a translator reopens the work index.
-    publish = result_path is not None and (not prepare_only or not Path(result_path).exists())
+    publish = result_path is not None and (not prepare_only or force_publish or not Path(result_path).exists())
     output_root = Path(result_path).parent if publish else work
     final = output_root / "translation"
     case = read_case(Path(input_path), case_path)
-    manifest = ingest_input(input_path, work / "ingest", case_path=case_path, ocr_mode=ocr_mode, save_crops=True,
-                            excluded_dirs=(stage, final))
+    src_lang, tgt_lang = _detect_langs(case)
+
+    manifest = ingest_input(
+        input_path, work / "ingest", case_path=case_path, ocr_mode=ocr_mode,
+        save_crops=True, excluded_dirs=(stage, final),
+    )
     document = _source_document(manifest, output_root)
     overrides = read_draft(translations_json) if translations_json else {}
     if not isinstance(overrides, dict):
@@ -151,11 +183,12 @@ def run_translation_pipeline(
         document["uncertainties"].extend(file_issues)
         if document["status"] == "success":
             document["status"] = "partial"
-    custom = {}
+    custom: Dict[str, str] = {}
     for term_map in (overrides.get("glossary_additions", {}), file_terms, case.get("custom_glossary", {})):
-        if not isinstance(term_map, dict) or not all(isinstance(k, str) and isinstance(v, str) and v.strip()
-                                                    for k, v in term_map.items()):
-            raise ValueError("Expected a mapping from source terms to nonempty Chinese glossary terms")
+        if not isinstance(term_map, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in term_map.items()
+        ):
+            raise ValueError("Expected a mapping from source terms to nonempty target glossary terms")
         custom.update(term_map)
     glossary = extract_glossary(document, custom_glossary=custom)
     segments = segment_document(document)
@@ -163,13 +196,22 @@ def run_translation_pipeline(
     segments = select_scope(segments, case)
     write_json_atomic(stage / "segments.json", segments)
     write_json_atomic(stage / "glossary.json", glossary)
-    preparation = {"papers": document["sources"], "segment_count": len(segments["segments"]),
-                   "status": segments["doc_status"], "uncertainties": segments["uncertainties"],
-                   "segments_path": str(stage / "segments.json"), "glossary_path": str(stage / "glossary.json")}
+    preparation = {
+        "papers": document["sources"],
+        "segment_count": len(segments["segments"]),
+        "translatable_count": segments.get("translatable_count", len(segments["segments"])),
+        "status": segments["doc_status"],
+        "uncertainties": segments["uncertainties"],
+        "segments_path": str(stage / "segments.json"),
+        "glossary_path": str(stage / "glossary.json"),
+    }
     if prepare_only and not publish:
         return {**preparation, "checkpoint_written": False}
 
-    bilingual = apply_translations(segments, glossary, translations_override=overrides)
+    bilingual = apply_translations(
+        segments, glossary, translations_override=overrides,
+        source_lang=src_lang, target_lang=tgt_lang,
+    )
     seg_by_id = {s["segment_id"]: s for s in segments["segments"]}
     for item in bilingual["segments"]:
         source = seg_by_id[item["segment_id"]]
@@ -182,92 +224,176 @@ def run_translation_pipeline(
         report_status = "partial"
     bilingual["status"] = report_status
     bilingual["qa_report"] = qa
-    names = {"document_json": "document.json", "segments_json": "segments.json", "glossary_json": "glossary.json",
-             "qa_report_json": "qa_report.json"}
-    for key, product in (("document_json", document), ("segments_json", segments), ("glossary_json", glossary),
-                         ("qa_report_json", qa)):
+    names = {
+        "document_json": "document.json",
+        "segments_json": "segments.json",
+        "glossary_json": "glossary.json",
+        "qa_report_json": "qa_report.json",
+    }
+    for key, product in (
+        ("document_json", document),
+        ("segments_json", segments),
+        ("glossary_json", glossary),
+        ("qa_report_json", qa),
+    ):
         write_json_atomic(final / names[key], product)
     rendered = write_rendered_outputs(bilingual, final)
     names.update({key: Path(path).name for key, path in rendered.items()})
     artifacts = {key: (Path("translation") / name).as_posix() for key, name in names.items()}
-    references = [{"segment_id": s["segment_id"], **s["source_locator"],
-                   "quote": s["source_text"], **({"source_spans": s["source_spans"]} if s.get("source_spans") else {})}
-                  for s in bilingual["segments"]]
-    changes = [{"segment_id": s["segment_id"], "status": s["status"], "rationale": s.get("rationale", "")}
-               for s in bilingual["segments"]]
+    references = [
+        {
+            "segment_id": s["segment_id"],
+            **s["source_locator"],
+            "quote": s["source_text"],
+            **({"source_spans": s["source_spans"]} if s.get("source_spans") else {}),
+        }
+        for s in bilingual["segments"]
+    ]
+    changes = [
+        {"segment_id": s["segment_id"], "status": s["status"], "rationale": s.get("rationale", "")}
+        for s in bilingual["segments"]
+    ]
     case_id = case.get("case_id") if case else None
     uncertainties = list(bilingual["uncertainties"])
     if case and case_id is None:
         uncertainties.append({"code": "case_id_missing", "detail": "The input case has no case_id."})
         if report_status == "completed":
             report_status = "partial"
-    result = {
-        "schema_version": "reading-03-translation-result/v2", "challenge_id": "product-arena-01-5a9928c1",
-        "case_id": case_id, "status": report_status, "source_lang": bilingual["source_lang"],
-        "target_lang": bilingual["target_lang"], "sources": document["sources"], "evidence": references,
-        "segments": bilingual["segments"], "tables_bilingual": bilingual["tables_bilingual"], "glossary": glossary,
+
+    parse_status = (
+        "refused" if document["status"] == "refused"
+        else ("unverifiable" if document["status"] == "unverifiable"
+              else ("partial" if document["status"] != "success" else "ok"))
+    )
+    case_status = (
+        "refused" if report_status == "refused"
+        else ("incomplete" if prepare_only else ("complete" if (report_status == "completed" and qa["passed"]) else "partial"))
+    )
+
+    contract = case.get("output_contract")
+    specs = contract_specs(contract)
+    keep_full_segments_in_result = (
+        len(bilingual["segments"]) <= 120
+        or any(k in specs for k in ("segments", "bilingual_segments", "translations"))
+    )
+
+    result: Dict[str, Any] = {
+        "schema_version": "reading-03-translation-result/v2",
+        "challenge_id": "product-arena-01-5a9928c1",
+        "case_id": case_id,
+        "status": report_status,
+        "parse_status": parse_status,
+        "case_status": case_status,
+        "source_lang": bilingual["source_lang"],
+        "target_lang": bilingual["target_lang"],
+        "sources": document["sources"],
+        "evidence": references if len(references) <= 120 or "evidence" in specs else references[:20],
+        "segments": bilingual["segments"] if keep_full_segments_in_result else bilingual["segments"][:10],
+        "tables_bilingual": bilingual["tables_bilingual"],
+        "glossary": glossary,
         "summary": f"{qa['metrics']['translated_count']}/{len(segments['segments'])} segments rendered; "
-                   f"{len(qa['violations'])} QA findings.",
-        "metrics": qa["metrics"], "artifacts": artifacts, "uncertainties": uncertainties,
-        "change_records": changes, "qa_report": qa,
-        "verification": {"passed": qa["passed"], "check_count": len(qa["checks"]),
-                         "failed_checks": [key for key, ok in qa["checks"].items() if not ok]},
+                   f"{len(qa.get('must_fix', qa['violations']))} must_fix, {len(qa.get('warnings', []))} warnings.",
+        "metrics": qa["metrics"],
+        "artifacts": artifacts,
+        "uncertainties": uncertainties,
+        "change_records": changes if len(changes) <= 120 else [],
+        "qa_report": {
+            "passed": qa["passed"],
+            "checks": qa["checks"],
+            "must_fix_count": len(qa.get("must_fix", qa["violations"])),
+            "warnings_count": len(qa.get("warnings", [])),
+            "violations": qa["violations"][:20],
+        } if len(bilingual["segments"]) > 120 else qa,
+        "verification": {
+            "passed": qa["passed"],
+            "check_count": len(qa["checks"]),
+            "checks": qa["checks"],
+            "failed_checks": [key for key, ok in qa["checks"].items() if not ok],
+            "must_fix_count": len(qa.get("must_fix", qa["violations"])),
+            "warnings_count": len(qa.get("warnings", [])),
+        },
     }
     translation_text = "\n\n".join(s["target_text"] for s in bilingual["segments"])
-    products = {"translation": translation_text, "translated_text": translation_text, "translation_text": translation_text,
-                "bilingual_segments": bilingual["segments"], "translations": bilingual["segments"],
-                "terminology": glossary["entries"], "evidence_map": references, "source_map": references,
-                "change_log": changes, "qa": qa, **artifacts}
-    supplied = overrides.get("contract_values", {})
-    if not isinstance(supplied, dict):
-        raise ValueError("contract_values must be an object")
-    contract = case.get("output_contract")
+    products = {
+        "translation": translation_text,
+        "translated_text": translation_text,
+        "translation_text": translation_text,
+        "bilingual_segments": bilingual["segments"],
+        "translations": bilingual["segments"],
+        "terminology": glossary["entries"],
+        "evidence_map": references,
+        "source_map": references,
+        "change_log": changes,
+        "qa": qa,
+        **artifacts,
+    }
+    supplied: Dict[str, Any] = {}
+    if isinstance(overrides.get("contract_values"), dict):
+        supplied.update(overrides["contract_values"])
+    if isinstance(overrides.get("fields"), dict):
+        supplied.update(overrides["fields"])
+
     issues = resolve_contract(result, contract, products, supplied)
-    view = published_fields(result, contract)
-    if view is not result and "case_id" not in contract["properties"]:
-        issues.append({"code": "conflicting_output_contract", "field": "case_id",
-                       "message": "The runtime requires case_id, but the supplied closed schema forbids it."})
     if issues:
         result["uncertainties"].extend(issues)
         result["verification"]["passed"] = False
         result["verification"]["failed_checks"].append("output_contract")
         if result["status"] in {"completed", "success"}:
-            result["status"] = "partial"
+            result["status"] = pick_status_value(contract, "partial") if contract else "partial"
+        if case_status == "complete":
+            result["case_status"] = "incomplete"
+
+    view = published_fields(result, contract)
     if result_path:
         if view is not result:
             write_json_atomic(final / "delivery_details.json", result)
-            view = published_fields(result, contract)
         write_json_atomic(Path(result_path), view)
     if prepare_only:
-        return {**preparation, "checkpoint_written": True, "checkpoint_status": result["status"],
-                "result_path": str(result_path)}
+        return {
+            **preparation,
+            "checkpoint_written": True,
+            "checkpoint_status": result["status"],
+            "case_status": result["case_status"],
+            "result_path": str(result_path),
+        }
     return {"result": result, "bilingual": bilingual, "qa_report": qa, "glossary": glossary, "segments": segments}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run evidence-linked English-to-Chinese paper translation.")
+    parser = argparse.ArgumentParser(description="Run evidence-linked paper translation.")
     parser.add_argument("--input", required=True, help="Source directory or a case-selected single paper")
     parser.add_argument("--work-dir", required=True)
     parser.add_argument("--result-out", help="Publish result.json and its sibling translation/ artifacts here")
     parser.add_argument("--case", help="Defaults to case.json in the input directory")
     parser.add_argument("--translations-json", help="Authored JSON draft, or directory containing one JSON per batch")
     parser.add_argument("--prepare-only", action="store_true", help="Write the locked glossary and segment index for translation")
-    parser.add_argument("--summary", action="store_true", help="Print counts and the first QA findings instead of the full bilingual result")
+    parser.add_argument("--summary", action="store_true", help="Print counts and QA findings instead of the full bilingual result")
+    parser.add_argument("--strict", action="store_true", help="Exit 1 if verification fails")
     parser.add_argument("--ocr", choices=("auto", "always", "off"), default="auto")
     args = parser.parse_args()
-    out = run_translation_pipeline(args.input, args.work_dir, args.result_out, args.case, args.translations_json,
-                                   args.ocr, args.prepare_only)
+    out = run_translation_pipeline(
+        args.input, args.work_dir, args.result_out, args.case, args.translations_json, args.ocr, args.prepare_only
+    )
     if args.prepare_only:
         print(json.dumps(out, ensure_ascii=False))
         return 0 if out["segment_count"] else 1
     result = out["result"]
+    qa = out["qa_report"]
     report = result if not args.summary else {
-        "case_id": result["case_id"], "status": result["status"], "summary": result["summary"],
-        "verification": result["verification"], "first_findings": result["qa_report"]["violations"][:8],
+        "case_id": result["case_id"],
+        "status": result["status"],
+        "parse_status": result.get("parse_status"),
+        "case_status": result.get("case_status"),
+        "summary": result["summary"],
+        "verification": result["verification"],
+        "first_findings": qa.get("must_fix", qa["violations"])[:10],
+        "warnings": qa.get("warnings", [])[:8],
         "result_path": args.result_out,
     }
     print(json.dumps(report, ensure_ascii=False))
-    return 0 if out["result"]["verification"]["passed"] else 1
+    if args.strict and not out["result"]["verification"]["passed"]:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

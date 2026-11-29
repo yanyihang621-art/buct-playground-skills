@@ -1,25 +1,41 @@
 {
-  "_example_notice": "Selected fields from the synthetic example_case.json run. This is an interface example.",
+  "_example_notice": "Selected fields from the synthetic example_case.json + example_draft.json run. This is an interface example only.",
   "schema_version": "reading-03-translation-result/v2",
+  "challenge_id": "product-arena-01-5a9928c1",
   "case_id": "example-reading03-upper-layer",
   "status": "completed",
+  "parse_status": "ok",
+  "case_status": "complete",
   "metrics": {
     "segment_count": 1,
     "translated_count": 1,
     "verbatim_count": 0,
+    "verified_sentence_pairs": 1,
     "pending_count": 0,
-    "alignment_completeness": 1,
-    "protected_token_fidelity": 1,
-    "terminology_consistency": 1,
-    "negation_preservation": 1,
+    "alignment_completeness": 1.0,
+    "protected_token_fidelity": 1.0,
+    "terminology_consistency": 1.0,
+    "negation_preservation": 1.0,
     "locked_term_count": 1,
     "uncertainty_count": 0
   },
-  "summary": "1/1 segments rendered; 0 QA findings.",
+  "summary": "1/1 segments rendered; 0 must_fix, 0 warnings.",
   "verification": {
     "passed": true,
-    "check_count": 7,
-    "failed_checks": []
+    "check_count": 8,
+    "checks": {
+      "status_honesty": true,
+      "alignment_completeness": true,
+      "protected_token_fidelity": true,
+      "numeric_fidelity": true,
+      "sentence_alignment": true,
+      "terminology_consistency": true,
+      "negation_and_scope_preservation": true,
+      "placeholder_and_leakage_check": true
+    },
+    "failed_checks": [],
+    "must_fix_count": 0,
+    "warnings_count": 0
   },
   "artifacts": {
     "document_json": "translation/document.json",

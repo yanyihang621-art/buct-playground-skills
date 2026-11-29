@@ -13,7 +13,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from pdf_utils import bbox_union, normalize_ligatures, round_bbox, write_json_atomic
+from pdf_utils import bbox_union, dehyphenate_lines, normalize_ligatures, round_bbox, write_json_atomic
 
 try:
     import fitz  # type: ignore
@@ -65,13 +65,19 @@ REF_AUTHOR_RE = re.compile(
 REF_VENUE_RE = re.compile(
     r"\b(?:proceedings|conference|workshop|journal|volume|pages|press|transactions)\b", re.IGNORECASE
 )
+PUBLISHER_STAMP = re.compile(
+    r"^(?:arxiv\s*:\s*\d|doi\s*:\s*10\.|https?://doi\.org/|published as a conference paper\b)",
+    re.I,
+)
+TICK = r"[+−-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+−-]?\d+)?%?"
+AXIS_TICKS = re.compile(rf"^(?:{TICK}\s+){{2}}{TICK}(?:\s|$)")
 
 
 def _classify_heading(blk: Dict[str, Any], body_font_size: float) -> Optional[Tuple[int, Optional[str], str]]:
     if blk.get("role") in ("table_ref", "footnote"):
         return None
     txt = blk.get("text", "").strip()
-    if not txt or len(txt) > 160:
+    if not txt or len(txt) > 160 or AXIS_TICKS.match(txt) or not any(c.isalpha() for c in txt):
         return None
     # Reject table/figure captions or sentences ending in period (except numbered like "1. Introduction")
     if FIGURE_CAPTION_RE.match(txt) or re.match(r"^(?:Table|Tab\.?|表)\s*\d+", txt, re.IGNORECASE):
@@ -111,6 +117,7 @@ def _extract_metadata(
     blocks: Sequence[Dict[str, Any]],
     body_font_size: float,
     toc: List[Dict[str, Any]],
+    page_height: float = 800.0,
 ) -> Dict[str, Any]:
     p1_blocks = [b for b in blocks if b["page"] == 1 and b.get("role") not in ("table_ref", "footnote")]
     title: Optional[str] = None
@@ -118,11 +125,21 @@ def _extract_metadata(
     affiliations: List[str] = []
     abstract: Optional[str] = None
     keywords: List[str] = []
-    byline_evidence = []
+    byline_evidence: List[Dict[str, Any]] = []
 
     if p1_blocks:
-        # Title: largest-font block in top 45% of page 1
-        top_cands = [b for b in p1_blocks if b["bbox"][1] < 380.0 and not ABSTRACT_HEADING_RE.match(b["text"])]
+        top_cands = []
+        for block in p1_blocks:
+            x0, y0, x1, y1 = block["bbox"]
+            text = block["text"].strip()
+            if PUBLISHER_STAMP.match(text):
+                block["role"] = "publication_notice"
+                continue
+            if y0 >= page_height * 0.48 or y1 - y0 > 2 * (x1 - x0) or not text:
+                continue
+            if not ABSTRACT_HEADING_RE.match(text) and len(text) <= 450:
+                top_cands.append(block)
+
         if top_cands:
             title_blk = max(top_cands, key=lambda b: (b["max_font_size"], -b["bbox"][1]))
             if title_blk["max_font_size"] >= body_font_size * 1.18 or title_blk["is_bold"]:
@@ -137,38 +154,61 @@ def _extract_metadata(
                     if b["bbox"][1] < title_y - 5.0:
                         continue
                     t = b["text"].strip()
-                    if ABSTRACT_HEADING_RE.match(t) or re.match(r"^(?:1\.?\s+Introduction|I\.\s+Introduction|1\.?\s+引言)", t, re.IGNORECASE):
+                    if ABSTRACT_HEADING_RE.match(t) or re.match(
+                        r"^(?:1\.?\s+Introduction|I\.\s+Introduction|1\.?\s+引言)", t, re.IGNORECASE
+                    ):
                         break
                     if b["bbox"][1] > title_y + 220.0:
                         break
+                    if b.get("role") == "publication_notice":
+                        continue
                     lines = b.get("lines", [])
                     first_line = lines[0] if lines else {"text": t}
                     runs = first_line.get("spaced_runs", [])
-                    names = ([run["text"] for run in runs] if runs else
-                             re.split(r",|;|、|；|\band\b", first_line["text"]))
-                    names = [re.sub(r"[*†‡\d]+$", "", name.strip()).strip() for name in names if name.strip()]
-                    # Require an identifiable author row; never split an undelimited
-                    # string into arbitrary pairs of words to guess a name boundary.
+                    names = (
+                        [run["text"] for run in runs]
+                        if runs
+                        else re.split(r",|;|、|；|\band\b", first_line["text"])
+                    )
+                    names = [re.sub(r"[*∗†‡\d]+$", "", name.strip()).strip() for name in names if name.strip()]
                     name_row = bool(names) and all(
                         re.fullmatch(r"(?:[A-ZÀ-ÖØ-Þ][\w.·’'\-]*\s+){1,4}[\w.·’'\-]+|[\u4e00-\u9fff]{2,5}", name)
-                        and not AFFILIATION_HINT_RE.search(name) for name in names)
+                        and not AFFILIATION_HINT_RE.search(name)
+                        for name in names
+                    )
                     if name_row and (len(runs) > 1 or (len(lines) > 1 and AFFILIATION_HINT_RE.search(t))):
                         authors.extend(names)
-                        byline_evidence.append({"field": "authors", "page": b["page"], "block_id": b["block_id"],
-                                                "bbox": first_line.get("bbox", b["bbox"]), "text": first_line["text"]})
+                        byline_evidence.append({
+                            "field": "authors",
+                            "page": b["page"],
+                            "block_id": b["block_id"],
+                            "bbox": first_line.get("bbox", b["bbox"]),
+                            "text": first_line["text"],
+                        })
                         for line in lines[1:]:
                             if "@" not in line["text"]:
                                 affiliations.append(line["text"])
-                                byline_evidence.append({"field": "affiliations", "page": b["page"],
-                                                        "block_id": b["block_id"], "bbox": line["bbox"], "text": line["text"]})
+                                byline_evidence.append({
+                                    "field": "affiliations",
+                                    "page": b["page"],
+                                    "block_id": b["block_id"],
+                                    "bbox": line["bbox"],
+                                    "text": line["text"],
+                                })
                         b["role"] = "authors"
                     elif AFFILIATION_HINT_RE.search(t):
-                        affiliations.append(t)
+                        for line in (lines or [{"text": t}]):
+                            lt = line["text"].strip()
+                            if lt and "@" not in lt:
+                                affiliations.append(lt)
                         b["role"] = "affiliation"
                     elif len(t) <= 180 and not t.endswith("."):
-                        # Split comma/and-separated authors if single clean line
-                        parts = [re.sub(r"[*†‡\d]+$", "", p).strip() for p in re.split(r",|;|\band\b", t) if p.strip()]
-                        authors.extend([p for p in parts if p])
+                        parts = [
+                            re.sub(r"[*∗†‡\d]+$", "", p).strip()
+                            for p in re.split(r",|;|\band\b", t)
+                            if p.strip()
+                        ]
+                        authors.extend(p for p in parts if p)
                         b["role"] = "authors"
 
     # Extract Abstract and Keywords from Page 1 (or Page 2)
@@ -189,13 +229,15 @@ def _extract_metadata(
                 if nxt["page"] > 2:
                     break
                 txt = nxt["text"].strip()
-                if (KEYWORDS_RE.match(txt) or _classify_heading(nxt, body_font_size)
-                        or FIGURE_CAPTION_RE.match(txt) or nxt.get("role") in {"table_ref", "footnote"}):
+                if (
+                    KEYWORDS_RE.match(txt)
+                    or _classify_heading(nxt, body_font_size)
+                    or FIGURE_CAPTION_RE.match(txt)
+                    or nxt.get("role") in {"table_ref", "footnote"}
+                ):
                     bounded = True
                     break
                 following.append(nxt)
-            # An explicit section boundary supports a multi-paragraph abstract.
-            # Without one, keep only the immediate paragraph after a standalone label.
             if not bounded:
                 following = [] if inline_rest else following[:1]
             for nxt in following:
@@ -252,15 +294,22 @@ def _extract_figures(
                             boxes.append(round_bbox(ib))
                 except Exception:
                     pass
-                # Also cluster large vector drawing regions if no raster images found
                 if not boxes:
-                    draw_rects = []
-                    for drw in page.get_drawings() or []:
-                        r = drw.get("rect")
-                        if r and (r.width >= 30.0 or r.height >= 25.0) and r.height > 4.0:
-                            draw_rects.append([float(r.x0), float(r.y0), float(r.x1), float(r.y1)])
-                    if draw_rects:
-                        boxes.append(bbox_union(draw_rects))
+                    if hasattr(page, "cluster_drawings"):
+                        try:
+                            for rect in page.cluster_drawings() or []:
+                                if (rect.width >= 30.0 or rect.height >= 25.0) and rect.height > 4.0:
+                                    boxes.append(round_bbox([rect.x0, rect.y0, rect.x1, rect.y1]))
+                        except Exception:
+                            boxes = []
+                    if not boxes:
+                        draw_rects = []
+                        for drw in page.get_drawings() or []:
+                            r = drw.get("rect")
+                            if r and (r.width >= 30.0 or r.height >= 25.0) and r.height > 4.0:
+                                draw_rects.append([float(r.x0), float(r.y0), float(r.x1), float(r.y1)])
+                        if draw_rects:
+                            boxes.append(bbox_union(draw_rects))
                 img_boxes_by_page[pnum] = boxes
 
         fig_idx = 0
@@ -270,16 +319,17 @@ def _extract_figures(
             m = FIGURE_CAPTION_RE.match(blk["text"].strip())
             if not m:
                 continue
-            # Body cross-references typically start with a finite verb immediately
-            # after the figure number. Caption punctuation makes the label explicit.
             suffix = blk["text"].strip()[m.end(2):]
-            if re.match(r"^\s+(?:shows?|presents?|demonstrates?|depicts?|illustrates?|reports?|summari[sz]es?|compares?|is|was|gives?)\b", suffix, re.I):
+            if re.match(
+                r"^\s+(?:shows?|presents?|demonstrates?|depicts?|illustrates?|reports?|summari[sz]es?|compares?|is|was|gives?)\b",
+                suffix,
+                re.I,
+            ):
                 continue
             fig_idx += 1
             blk["role"] = "figure_caption"
             pnum = blk["page"]
             cb = blk["bbox"]
-            # Find nearest image box above (or below) caption
             best_img = None
             best_dist = 9999.0
             for ib in img_boxes_by_page.get(pnum, []):
@@ -314,9 +364,56 @@ def _extract_figures(
             doc.close()
 
 
-def _extract_references(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    from pdf_utils import dehyphenate_lines
+def _tag_figure_interior_blocks(
+    blocks: Sequence[Dict[str, Any]],
+    figures: Sequence[Dict[str, Any]],
+    sections: Sequence[Dict[str, Any]],
+) -> None:
+    """Tag short diagram label blocks inside figure bounding boxes as 'figure_text'."""
+    fig_boxes_by_page: Dict[int, List[List[float]]] = {}
+    for fig in figures:
+        ib = fig.get("image_bbox")
+        if ib and len(ib) == 4:
+            fig_boxes_by_page.setdefault(int(fig["page"]), []).append(ib)
+    if not fig_boxes_by_page:
+        return
 
+    tagged_ids: set[str] = set()
+    for blk in blocks:
+        if blk.get("role") != "body":
+            continue
+        pnum = int(blk.get("page", 0))
+        fboxes = fig_boxes_by_page.get(pnum)
+        if not fboxes:
+            continue
+        bx0, by0, bx1, by1 = blk["bbox"]
+        cx = (bx0 + bx1) / 2.0
+        cy = (by0 + by1) / 2.0
+        txt = (blk.get("text") or "").strip()
+        if not txt or len(txt) > 120:
+            continue
+        if txt.endswith((".", "。", "!", "?", "；", ";")) and len(txt.split()) >= 8:
+            continue
+        if FIGURE_CAPTION_RE.match(txt) or re.match(r"^(?:Table|Tab\.?|表|\d+(?:\.\d+)*)\s+", txt, re.I):
+            continue
+        for fb in fboxes:
+            if (fb[0] - 4.0) <= cx <= (fb[2] + 4.0) and (fb[1] - 4.0) <= cy <= (fb[3] + 4.0):
+                blk["role"] = "figure_text"
+                tagged_ids.add(blk["block_id"])
+                break
+
+    if not tagged_ids:
+        return
+
+    def _prune(sec_list: Sequence[Dict[str, Any]]) -> None:
+        for sec in sec_list:
+            sec["block_ids"] = [bid for bid in sec.get("block_ids", []) if bid not in tagged_ids]
+            _prune(sec.get("children", []))
+
+    _prune(sections)
+
+
+def _extract_references(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     entries = []
     margins: Dict[Tuple[int, Any], List[float]] = {}
     in_refs = False
@@ -331,11 +428,10 @@ def _extract_references(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]
                 continue
         if blk.get("role") in {"table_ref", "header", "footer", "footnote", "figure_caption"}:
             continue
-        # Section labels can lag the layout. A standalone appendix title may still
-        # have section_path=["References"]; never restart from this stale label.
         if REF_END_RE.match(txt) and (
-            blk.get("is_bold") or blk.get("role") == "heading" or
-            (len(txt) <= 120 and not txt.endswith((".", "。")) and not REF_YEAR_RE.search(txt))
+            blk.get("is_bold")
+            or blk.get("role") == "heading"
+            or (len(txt) <= 120 and not txt.endswith((".", "。")) and not REF_YEAR_RE.search(txt))
         ):
             break
         if not txt:
@@ -346,8 +442,6 @@ def _extract_references(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]
             continue
         region = (blk["page"], blk.get("column"))
         entries.append((blk, region, lines))
-        # Learn hanging-indent margins separately for each page and column, from
-        # entries displaying both the first-line and the continuation alignment.
         start_x = lines[0]["bbox"][0]
         if len(lines) > 1 and 3 <= lines[1]["bbox"][0] - start_x <= 40 and (
             REF_ITEM_RE.match(txt) or REF_YEAR_RE.search(txt[:550])
@@ -363,8 +457,6 @@ def _extract_references(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]
         for i, ln in enumerate(lines):
             text = ln["text"].strip()
             marker = REF_ITEM_RE.match(text)
-            # Numbered entries always require the next number to split. In a flat
-            # author-year list use an author-like start and a nearby publication year.
             hanging_start = margin is not None and abs(ln["bbox"][0] - margin) <= 2
             author_start = False
             if margin is None and REF_AUTHOR_RE.match(text) and not (i == 0 and blk.get("continuation_of")):
@@ -376,8 +468,11 @@ def _extract_references(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]
                     refs[-1]["raw_text"] = dehyphenate_lines(parts)[0]
                 parts = []
                 refs.append({
-                    "ref_id": f"ref_{len(refs) + 1}", "marker": (marker[1] or marker[2]) if marker else None,
-                    "page": blk["page"], "printed_page": blk.get("printed_page"), "bbox": list(ln["bbox"]),
+                    "ref_id": f"ref_{len(refs) + 1}",
+                    "marker": (marker[1] or marker[2]) if marker else None,
+                    "page": blk["page"],
+                    "printed_page": blk.get("printed_page"),
+                    "bbox": list(ln["bbox"]),
                     "anchors": [],
                 })
             parts.append(text)
@@ -385,8 +480,12 @@ def _extract_references(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]
             if i > 0 and anchors and anchors[-1]["block_id"] == blk.get("block_id"):
                 anchors[-1]["bbox"] = bbox_union([anchors[-1]["bbox"], ln["bbox"]])
             else:
-                anchors.append({"page": blk["page"], "printed_page": blk.get("printed_page"),
-                                "block_id": blk.get("block_id"), "bbox": list(ln["bbox"])})
+                anchors.append({
+                    "page": blk["page"],
+                    "printed_page": blk.get("printed_page"),
+                    "block_id": blk.get("block_id"),
+                    "bbox": list(ln["bbox"]),
+                })
             refs[-1]["bbox"] = anchors[0]["bbox"]
     if refs:
         refs[-1]["raw_text"] = dehyphenate_lines(parts)[0]
@@ -405,7 +504,6 @@ def parse_document_structure(
     blocks = layout_data.get("blocks", [])
     body_font_size = float(diagnostics.get("body_font_size", 10.0))
 
-    # Read PDF bookmarks / TOC when present
     toc_list: List[Dict[str, Any]] = []
     if fitz is not None and not diagnostics.get("encrypted") and not diagnostics.get("corrupt") and Path(pdf_path).exists():
         try:
@@ -419,16 +517,16 @@ def parse_document_structure(
         except Exception:
             toc_list = []
 
-    metadata = _extract_metadata(blocks, body_font_size, toc_list)
+    page_profiles = diagnostics.get("page_profiles") or [{}]
+    metadata = _extract_metadata(blocks, body_font_size, toc_list, page_profiles[0].get("height", 800.0))
 
-    # Build hierarchical section tree
     root_sections: List[Dict[str, Any]] = []
     stack: List[Dict[str, Any]] = []
     sec_counter = 0
     sec_by_id: Dict[str, Dict[str, Any]] = {}
 
     for blk in blocks:
-        if blk.get("role") in ("title", "authors", "affiliation", "abstract", "keywords", "table_ref", "footnote"):
+        if blk.get("role") in ("title", "authors", "affiliation", "publication_notice", "abstract", "keywords", "footnote"):
             continue
         cls = _classify_heading(blk, body_font_size)
         if cls is not None:
@@ -471,7 +569,6 @@ def parse_document_structure(
             for s in stack:
                 s["page_end"] = max(s["page_end"], blk["page"])
 
-    # Assign section_id to tables, formulas, and extract figures & references
     blk_by_id = {b["block_id"]: b for b in blocks}
     for tab in tables:
         anchor = next((b for b in blocks if b.get("table_id") == tab["table_id"]), None)
@@ -485,6 +582,7 @@ def parse_document_structure(
                 eq["section_id"] = ref_b.get("section_id")
 
     figures = _extract_figures(pdf_path, blocks, max_pages=max_pages)
+    _tag_figure_interior_blocks(blocks, figures, root_sections)
     references = _extract_references(blocks)
 
     return {

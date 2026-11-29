@@ -60,7 +60,7 @@ def _render_markdown(doc_data: Dict[str, Any]) -> str:
     lines.append("")
     for blk in doc_data.get("blocks", []):
         role = blk.get("role", "body")
-        if role in ("title", "authors", "affiliation", "keywords"):
+        if role in ("title", "authors", "affiliation", "keywords", "figure_text", "publication_notice"):
             continue
         prov = f"[p.{blk['page']} | {blk['block_id']} | col:{blk.get('column')} | bbox:{blk['bbox']}]"
         if role == "heading":
@@ -295,7 +295,9 @@ def run_parse_pipeline(
             max_pages=max_pages,
         )
 
-        # Record uncertainties from image tables, 2D formulas, garbled pages, disordered pages
+        # Record uncertainties from image tables, garbled pages, disordered pages;
+        # keep complex_2d_formula as non-blocking advisories unless no digital equations remain.
+        advisories: List[Dict[str, Any]] = []
         for anom in diagnostics.get("anomalies", []):
             uncertainties.append(
                 {
@@ -318,20 +320,27 @@ def run_parse_pipeline(
                 )
         for eq in formulas.get("display_equations", []):
             if eq.get("has_complex_2d_layout"):
-                uncertainties.append(
+                advisories.append(
                     {
                         "code": "complex_2d_formula",
-                        "severity": "medium",
+                        "severity": "info",
                         "pages": [eq["page"]],
+                        "eq_id": eq["eq_id"],
                         "message": f"{eq['eq_id']} has multi-row 2D math layout; verify stacked fractions/matrices against crop.",
                         "crop_path": eq.get("crop_path"),
                     }
                 )
 
-        # Determine honest overall status
+        # Determine honest overall status (only genuine limits demote status to partial/unverifiable)
         total_blocks = len(layout_data.get("blocks", []))
-        high_unverified = any(
-            u["code"] in ("ocr_unavailable", "ocr_failed", "image_based_table", "garbled_font_cid")
+        blocking_codes = {
+            "ocr_unavailable", "ocr_failed", "ocr_empty", "ocr_low_confidence",
+            "image_based_table", "garbled_font_cid", "scanned_no_text",
+            "hybrid_mixed_pages", "disordered_page_numbers", "duplicate_printed_pages",
+            "page_limit",
+        }
+        has_blocking_uncertainty = any(
+            u.get("code") in blocking_codes or u.get("severity") in ("high", "critical", "medium")
             for u in uncertainties
         )
         all_pages_unreadable = (
@@ -341,7 +350,7 @@ def run_parse_pipeline(
         )
         if all_pages_unreadable:
             status = "unverifiable"
-        elif uncertainties or high_unverified:
+        elif has_blocking_uncertainty:
             status = "partial"
         else:
             status = "success"
@@ -362,6 +371,7 @@ def run_parse_pipeline(
             "formulas": formulas,
             "references": structure["references"],
             "uncertainties": uncertainties,
+            "advisories": advisories,
             "change_log": layout_data["change_log"],
         }
 

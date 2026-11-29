@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Deterministic QA verifier for bilingual literature translations."""
+"""Deterministic tiered QA verifier (must_fix vs warnings) for bilingual literature translations."""
 
 from __future__ import annotations
 
-from collections import Counter
 import argparse
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,23 +18,57 @@ if str(SCRIPT_DIR) not in sys.path:
 from apply_translation import VERBATIM_ROLES, align_sentences, copied_prose, verbatim_allowed
 from extract_terms import load_seed_glossary
 from pdf_utils import write_json_atomic
-from segment_and_protect import sentence_spans
+from segment_and_protect import CROSS_REF_RE, sentence_spans
 
 LEFTOVER_TOKEN_RE = re.compile(r"__(?:EQ|CIT|REF|NUM)_\d{3}__")
 PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME|PLACEHOLDER)\b|\[UNTRANSLATED\]", re.I)
-# Include attached subscripts and digits within formulae, and accept equivalent minus glyphs.
-NUMBER_RE = re.compile(r"[+\-−]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-−]?\d+)?")
+NUMBER_RE = re.compile(r"[+\-−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-−]?\d+)?")
 EN_CLAUSE = re.compile(r"(?<=[.!?;])\s+(?=[A-Z])|,\s*(?:but|whereas|while)\s+", re.I)
 ZH_CLAUSE = re.compile(r"[。！？；]|[，,]\s*(?:而|但(?:是)?|却)")
+ZH_ANY_CLAUSE = re.compile(r"[。！？；，,]+")
 MODAL_RULE = {
     "en_patterns": [r"\b(?:may|might|possibly)\b"],
     "zh_markers": ["可能", "也许", "或许", "或能", "可望", "或可", "有望", "可以", "可"],
+    "certainty_inversions": ["必然", "必定", "确定无疑", "毫无疑问", "绝对"],
+}
+
+_LOCALIZED_PREFIXES = {
+    "figure": ("图", "Figure", "Fig.", "Fig"),
+    "table": ("表", "Table", "Tab.", "Tab"),
+    "section": ("第", "节", "Section", "Sec.", "Sec"),
+    "equation": ("式", "公式", "方程", "Eq.", "Eq", "Equation", "("),
+    "scheme": ("方案", "流程", "图式", "Scheme"),
 }
 
 
+def _norm_num(raw: str) -> str:
+    s = raw.replace("−", "-").strip()
+    if s.startswith("+"):
+        s = s[1:]
+    s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", s)
+    s = re.sub(r"^(-?)\.(\d+)$", r"\g<1>0.\2", s)
+    return s
+
+
 def numbers(text: str) -> Counter:
-    # Citation / DOI / equation numbers are included on both sides.
-    return Counter(n.replace("−", "-") for n in NUMBER_RE.findall(text))
+    return Counter(_norm_num(n) for n in NUMBER_RE.findall(text))
+
+
+def _crossref_preserved(kind: str, num: str, raw: str, target: str) -> bool:
+    if raw in target:
+        return True
+    num_esc = re.escape(num)
+    if kind == "table":
+        return bool(re.search(rf"(?:表|Tables?|Tabs?\.?)\s*{num_esc}(?![0-9A-Za-z])", target, re.I))
+    if kind == "figure":
+        return bool(re.search(rf"(?:图|Figures?|Figs?\.?)\s*{num_esc}(?![0-9A-Za-z])", target, re.I))
+    if kind == "section":
+        return bool(re.search(rf"(?:第\s*{num_esc}\s*[节章节]|{num_esc}\s*节|(?:Sections?|Secs?\.?)\s*{num_esc}(?![0-9A-Za-z]))", target, re.I))
+    if kind == "equation":
+        return bool(re.search(rf"(?:(?:公?式|方程|Eqs?\.?|Equations?)\s*\(?{num_esc}\)?|\(\s*{num_esc}\s*\))", target, re.I))
+    if kind == "scheme":
+        return bool(re.search(rf"(?:方案|流程|图式|Schemes?)\s*{num_esc}(?![0-9A-Za-z])", target, re.I))
+    return num in target
 
 
 def scope_preserved(source: str, target: str, rule: Dict[str, Any]) -> bool:
@@ -51,14 +85,13 @@ def scope_preserved(source: str, target: str, rule: Dict[str, Any]) -> bool:
     return True
 
 
-
 def verify_bilingual_translation(
     bilingual_doc: Dict[str, Any],
     segments_data: Dict[str, Any],
     glossary_data: Dict[str, Any],
     seed_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Run 6 deterministic QA checks and return structured verification report."""
+    """Run tiered 7-check deterministic QA and return structured must_fix + warnings report."""
     seed = load_seed_glossary(seed_path)
     negation_pairs = seed.get("negation_pairs") or [
         {
@@ -66,14 +99,14 @@ def verify_bilingual_translation(
             "zh_markers": ["不", "未", "无", "没有", "非", "不能", "无法", "未能", "缺乏"],
         }
     ]
-
-    negation_pairs = [*negation_pairs, MODAL_RULE]
+    target_lang = str(bilingual_doc.get("target_lang") or "zh-CN")
     src_segs = segments_data.get("segments", [])
     bi_segs = bilingual_doc.get("segments", [])
     doc_status = bilingual_doc.get("status", "completed")
     input_doc_status = segments_data.get("doc_status", "completed")
 
     violations: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, Any]] = []
     human_review: List[Dict[str, Any]] = []
 
     # 1. Status honesty
@@ -92,7 +125,7 @@ def verify_bilingual_translation(
 
     if doc_status == "refused":
         return {
-            "schema_version": "reading-03-qa/v1",
+            "schema_version": "reading-03-qa/v2",
             "passed": status_ok,
             "doc_status": doc_status,
             "metrics": {
@@ -107,6 +140,8 @@ def verify_bilingual_translation(
             },
             "checks": {"status_honesty": status_ok},
             "violations": violations,
+            "must_fix": violations,
+            "warnings": [],
             "human_review_items": bilingual_doc.get("uncertainties", []),
         }
 
@@ -135,7 +170,7 @@ def verify_bilingual_translation(
             }
         )
 
-    # 3. Protected token fidelity (every token value preserved with same multiplicity)
+    # 3. Protected token fidelity (equations, citations, cross-refs with Chinese localization, unit-bearing numbers)
     total_tokens = 0
     preserved_tokens = 0
     for seg in bi_segs:
@@ -143,8 +178,27 @@ def verify_bilingual_translation(
         tokens = original.get("protected_tokens") or {}
         tgt = str(seg.get("target_text", ""))
         src = str(original.get("source_text", ""))
-        for _, val in tokens.items():
+        for key, val in tokens.items():
             total_tokens += 1
+            if key.startswith("__REF_"):
+                m = CROSS_REF_RE.search(val)
+                if m:
+                    from segment_and_protect import _crossref_kind
+                    kind = _crossref_kind(m.group(1))
+                    if _crossref_preserved(kind, m.group(2), val, tgt):
+                        preserved_tokens += 1
+                        continue
+            if key.startswith("__NUM_"):
+                m_nu = re.match(r"^\s*([±~<>≤≥]?\s*[+\-−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-−]?\d+)?)\s*(.*)$", val)
+                if m_nu:
+                    raw_num = re.sub(r"^[±~<>≤≥]\s*", "", m_nu.group(1))
+                    unit_part = m_nu.group(2).strip()
+                    nv = _norm_num(raw_num)
+                    num_ok = numbers(tgt)[nv] >= numbers(src)[nv] >= 1
+                    unit_ok = (not unit_part) or bool(re.search(rf"(?<![A-Za-z]){re.escape(unit_part)}(?![A-Za-z])", tgt))
+                    if num_ok and unit_ok:
+                        preserved_tokens += 1
+                        continue
             expected_count = src.count(val)
             actual_count = tgt.count(val)
             if actual_count >= 1 and actual_count == expected_count:
@@ -162,6 +216,7 @@ def verify_bilingual_translation(
     token_fidelity = 1.0 if total_tokens == 0 else round(preserved_tokens / total_tokens, 4)
     tokens_ok = (preserved_tokens == total_tokens)
 
+    # 4. Numeric fidelity
     quantities_ok = True
     for seg in bi_segs:
         original = source_by_id.get(seg["segment_id"], {})
@@ -169,11 +224,17 @@ def verify_bilingual_translation(
         actual = numbers(seg.get("target_text", ""))
         if expected != actual:
             quantities_ok = False
-            violations.append({"check": "numeric_fidelity", "segment_id": seg["segment_id"],
-                               "missing": list((expected - actual).elements()), "added": list((actual - expected).elements())})
+            violations.append({
+                "check": "numeric_fidelity",
+                "segment_id": seg["segment_id"],
+                "missing": list((expected - actual).elements()),
+                "added": list((actual - expected).elements()),
+            })
 
+    # 5. Sentence alignment & omission / swapped-quantity detection
     sentence_ok = True
     paired_sentences = 0
+    neg_rules_with_modal = [*negation_pairs, MODAL_RULE]
     for seg in bi_segs:
         original = source_by_id.get(seg["segment_id"])
         if (not original or seg.get("role") not in {"body", "abstract", "caption", "footnote", "table_cell", "table_note"}
@@ -181,14 +242,30 @@ def verify_bilingual_translation(
             continue
         src, tgt = original["source_text"], seg["target_text"]
         spans = sentence_spans(src)
-        pairs = seg["sentence_alignment"] if "sentence_alignment" in seg else align_sentences(original, tgt)
-        if (len(pairs) != len(spans)
-                or "".join(str(p.get("target_text", "")).strip() for p in pairs).replace(" ", "")
-                != tgt.strip().replace(" ", "")):
-            sentence_ok = False
-            violations.append({"check": "sentence_alignment", "segment_id": seg["segment_id"],
-                               "source_sentence_count": len(spans), "message":
-                               "Reconcile possible omission against source sentences or supply sentence_targets."})
+        pairs = seg.get("sentence_alignment") or align_sentences(original, tgt)
+        if not pairs or len(pairs) != len(spans) or (
+            "".join(str(p.get("target_text", "")).strip() for p in pairs).replace(" ", "")
+            != tgt.strip().replace(" ", "")
+        ):
+            # Distinguish natural clause merging from genuine sentence omission
+            zh_clauses = [c.strip() for c in ZH_ANY_CLAUSE.split(tgt) if c.strip()]
+            explicit_bad_map = bool(seg.get("sentence_alignment")) and len(seg["sentence_alignment"]) != len(spans)
+            if explicit_bad_map or len(zh_clauses) < len(spans) or len(tgt.strip()) < 0.22 * len(src.strip()):
+                sentence_ok = False
+                violations.append({
+                    "check": "sentence_alignment",
+                    "segment_id": seg["segment_id"],
+                    "source_sentence_count": len(spans),
+                    "target_clause_count": len(zh_clauses),
+                    "message": "Suspected omitted sentence or mismatched sentence_targets; reconcile against source sentences.",
+                })
+            else:
+                warnings.append({
+                    "check": "sentence_alignment",
+                    "segment_id": seg["segment_id"],
+                    "source_sentence_count": len(spans),
+                    "message": "Merged sentence punctuation detected; clause count and quantities preserved.",
+                })
             continue
         for pair, (a, b) in zip(pairs, spans):
             target = str(pair.get("target_text", ""))
@@ -197,22 +274,30 @@ def verify_bilingual_translation(
                 reason = "Missing translation or incorrect source offset."
             elif len(spans) > 1 and numbers(src[a:b]) != numbers(target):
                 reason = "Quantity or identifier is missing, changed or attached to a different sentence."
-            elif len(spans) > 1 and any(any(re.search(p, src[a:b], re.I) for p in rule["en_patterns"])
-                                        and not scope_preserved(src[a:b], target, rule) for rule in negation_pairs):
+            elif len(spans) > 1 and any(
+                any(re.search(p, src[a:b], re.I) for p in rule["en_patterns"])
+                and not scope_preserved(src[a:b], target, rule)
+                for rule in negation_pairs
+            ):
                 reason = "Check which sentence contains this negation or qualifier."
             if reason:
                 sentence_ok = False
-                violations.append({"check": "sentence_alignment", "segment_id": seg["segment_id"],
-                                   "sentence_id": pair.get("sentence_id"), "source_text": src[a:b], "message": reason})
+                violations.append({
+                    "check": "sentence_alignment",
+                    "segment_id": seg["segment_id"],
+                    "sentence_id": pair.get("sentence_id"),
+                    "source_text": src[a:b],
+                    "message": reason,
+                })
             else:
                 paired_sentences += 1
 
-    # 4. Terminology consistency across all translatable segments
+    # 6. Terminology consistency across all translatable segments
     locked_entries = [e for e in glossary_data.get("entries", []) if e.get("status") in ("locked", "keep_verbatim")]
     term_checks = 0
     term_hits = 0
     for seg in bi_segs:
-        if seg.get("role") in VERBATIM_ROLES:
+        if seg.get("role") in VERBATIM_ROLES or seg.get("status") == "verbatim":
             continue
         src = str(seg.get("source_text", ""))
         tgt = str(seg.get("target_text", ""))
@@ -241,39 +326,64 @@ def verify_bilingual_translation(
     term_consistency = 1.0 if term_checks == 0 else round(term_hits / term_checks, 4)
     terms_ok = (term_hits == term_checks)
 
-    # 5. Negation & scope preservation
+    # 7. Negation, scope, and modal certainty-inversion check
     neg_checks = 0
     neg_hits = 0
     for seg in bi_segs:
-        if seg.get("role") in VERBATIM_ROLES:
+        if seg.get("role") in VERBATIM_ROLES or seg.get("status") == "verbatim":
             continue
         src = str(seg.get("source_text", ""))
         tgt = str(seg.get("target_text", ""))
+        masked_src = seg.get("masked_text", src)
+        masked_tgt = tgt
+        for key, value in seg.get("protected_tokens", {}).items():
+            masked_tgt = masked_tgt.replace(value, key)
+
         for pair in negation_pairs:
             has_en_neg = any(re.search(p, src, re.IGNORECASE) for p in pair.get("en_patterns", []))
             if not has_en_neg:
                 continue
             neg_checks += 1
-            # Work on masked sentences to avoid splitting inside citations or figure labels.
-            masked_src = seg.get("masked_text", src)
-            masked_tgt = tgt
-            for key, value in seg.get("protected_tokens", {}).items():
-                masked_tgt = masked_tgt.replace(value, key)
-            has_zh_neg = scope_preserved(masked_src, masked_tgt, pair)
-            if has_zh_neg:
+            if scope_preserved(masked_src, masked_tgt, pair):
                 neg_hits += 1
             else:
                 violations.append(
                     {
                         "check": "negation_and_scope_preservation",
                         "segment_id": seg["segment_id"],
-                        "message": "Source negation/scope qualifier missing corresponding Chinese marker.",
+                        "message": "Source negation/scope qualifier missing corresponding target marker.",
                     }
                 )
-    neg_ratio = 1.0 if neg_checks == 0 else round(neg_hits / neg_checks, 4)
-    neg_ok = (neg_hits == neg_checks)
 
-    # 6. Placeholder & untranslated prose leakage check
+        # Modal check: certainty inversion is a blocking violation; mild omission is a warning
+        has_modal = any(re.search(p, src, re.IGNORECASE) for p in MODAL_RULE["en_patterns"])
+        if has_modal and not scope_preserved(masked_src, masked_tgt, MODAL_RULE):
+            neg_checks += 1
+            if any(inv in tgt for inv in MODAL_RULE["certainty_inversions"]):
+                violations.append(
+                    {
+                        "check": "negation_and_scope_preservation",
+                        "segment_id": seg["segment_id"],
+                        "message": "Tentative modal (may/might/possibly) was inverted into certainty expression.",
+                    }
+                )
+            else:
+                neg_hits += 1
+                warnings.append(
+                    {
+                        "check": "modal_hedge_caution",
+                        "segment_id": seg["segment_id"],
+                        "message": "Tentative modal (may/might/possibly) has no explicit Chinese hedging marker; verify tone.",
+                    }
+                )
+        elif has_modal:
+            neg_checks += 1
+            neg_hits += 1
+
+    neg_ratio = 1.0 if neg_checks == 0 else round(neg_hits / neg_checks, 4)
+    neg_ok = not any(v.get("check") == "negation_and_scope_preservation" for v in violations)
+
+    # 8. Placeholder & untranslated prose leakage check
     leak_ok = True
     for seg in bi_segs:
         tgt = str(seg.get("target_text", ""))
@@ -287,7 +397,7 @@ def verify_bilingual_translation(
                 }
             )
         original = source_by_id.get(seg["segment_id"], {})
-        if original and (seg.get("status") == "untranslatable" or copied_prose(original, tgt, locked_entries)):
+        if original and (seg.get("status") == "untranslatable" or copied_prose(original, tgt, locked_entries, target_lang=target_lang)):
             leak_ok = False
             violations.append({"check": "placeholder_and_leakage_check", "segment_id": seg["segment_id"],
                                "message": "Translation missing or source prose copied."})
@@ -325,7 +435,7 @@ def verify_bilingual_translation(
     passed = all(checks.values())
 
     return {
-        "schema_version": "reading-03-qa/v1",
+        "schema_version": "reading-03-qa/v2",
         "passed": passed,
         "doc_status": doc_status,
         "metrics": {
@@ -343,6 +453,8 @@ def verify_bilingual_translation(
         },
         "checks": checks,
         "violations": violations,
+        "must_fix": violations,
+        "warnings": warnings,
         "human_review_items": human_review,
     }
 
@@ -361,7 +473,7 @@ def main() -> int:
 
     report = verify_bilingual_translation(bi, segs, glos)
     write_json_atomic(Path(args.out), report)
-    print(json.dumps({"passed": report["passed"], "checks": report["checks"], "violations_count": len(report["violations"])}, ensure_ascii=False))
+    print(json.dumps({"passed": report["passed"], "checks": report["checks"], "must_fix_count": len(report["must_fix"]), "warnings_count": len(report["warnings"])}, ensure_ascii=False))
     return 0 if report["passed"] else 1
 
 

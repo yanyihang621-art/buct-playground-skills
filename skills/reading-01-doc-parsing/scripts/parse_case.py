@@ -10,7 +10,10 @@ import tempfile
 import time
 from pathlib import Path
 
-import fitz
+try:
+    import fitz
+except ImportError:
+    fitz = None
 
 from build_result import build_result, publish_result
 from output_contract import contract_fields, contract_issues, strict_fields
@@ -22,6 +25,9 @@ def preview_document(path):
     """Capture actual first-page text and boxes before costly layout analysis or OCR."""
     doc = {"source_file": str(path), "status": "partial", "blocks": [], "diagnostics": {},
            "uncertainties": []}
+    if fitz is None:
+        doc["uncertainties"].append({"code": "pymupdf_unavailable", "detail": "PyMuPDF (fitz) is not installed."})
+        return doc
     try:
         with fitz.open(path) as pdf:
             doc["diagnostics"]["page_count"] = len(pdf)
@@ -59,8 +65,12 @@ def finalize(case, result, answers=None):
                 result["uncertainties"].append(note)
     result["uncertainties"] = [item for item in result["uncertainties"]
                                if item.get("code") not in {"awaiting_task_synthesis", "contract_field_unfilled",
-                                                           "contract_field_invalid"}]
-    result["uncertainties"].extend(contract_issues(case, result))
+                                                           "contract_field_invalid", "missing_contract_field",
+                                                           "contract_shape_mismatch"}]
+    contract = case.get("output_contract")
+    allowed = strict_fields(case)
+    check_target = {k: v for k, v in result.items() if k in allowed} if allowed is not None else result
+    result["uncertainties"].extend(contract_issues(contract, check_target))
     states = {doc["status"] for doc in result["documents"]}
     if len(states) == 1 and "success" not in states:
         result["status"] = next(iter(states))
