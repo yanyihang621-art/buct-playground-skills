@@ -41,6 +41,10 @@ def _format_entry(entry: Dict[str, Any], multi_paper: bool) -> str:
     page = entry.get("page")
     pp = entry.get("printed_page")
     p_str = f" p.{page}" if page is not None else ""
+    if entry.get("kind") == "footnote":
+        p_str += f" footnote {entry.get('marker') or '(unmarked)'} {entry.get('block_id') or anc}"
+        for span in entry.get("source_spans", [])[1:]:
+            p_str += f" + {span.get('block_id')} p.{span.get('page')} bbox={span.get('bbox')}"
     if pp and str(pp) != str(page):
         p_str += f"(printed:{pp})"
     bbox = entry.get("bbox")
@@ -55,21 +59,22 @@ def _dump_raw_pdf_page(meta: Dict[str, Any], paper_filter: str | None, page_num:
     papers = meta.get("papers") or []
     if paper_filter:
         papers = [p for p in papers if p.get("paper_id") == paper_filter]
-    elif papers:
-        papers = papers[:1]
     for p in papers:
+        page_count = p.get("page_count")
+        if not paper_filter and len(papers) > 1 and page_count and not (1 <= page_num <= page_count):
+            continue
         src = Path(p.get("source_file") or "")
         if src.suffix.lower() != ".pdf" or not src.is_file():
             continue
-        print(f"--- RAW PDF TEXT ({p.get('paper_id')} p.{page_num}) ---")
         try:
             import fitz  # type: ignore
             doc = fitz.open(str(src))
             try:
                 if 1 <= page_num <= doc.page_count:
+                    print(f"=== RAW PAGE {page_num} ({p.get('paper_id')}: {src.name}) ===")
                     print(doc[page_num - 1].get_text("text"))
-                else:
-                    print(f"(page {page_num} out of bounds 1..{doc.page_count})")
+                elif paper_filter or len(papers) == 1:
+                    print(f"(page {page_num} out of bounds 1..{doc.page_count} in {src.name})")
             finally:
                 doc.close()
             continue
@@ -81,7 +86,9 @@ def _dump_raw_pdf_page(meta: Dict[str, Any], paper_filter: str | None, page_num:
                 [pdftotext, "-layout", "-f", str(page_num), "-l", str(page_num), str(src), "-"],
                 capture_output=True, text=True, timeout=20, check=False,
             )
-            print(proc.stdout)
+            if proc.returncode == 0 and proc.stdout:
+                print(f"=== RAW PAGE {page_num} ({p.get('paper_id')}: {src.name}) ===")
+                print(proc.stdout)
 
 
 def _render_pdf_page(meta: Dict[str, Any], paper_filter: str | None, page_num: int, out_png: Path) -> int:
@@ -169,6 +176,7 @@ def main() -> int:
     parser.add_argument("--tables", action="store_true", help="Print all extracted tables")
     parser.add_argument("--figures", action="store_true", help="Print all figure captions")
     parser.add_argument("--formulas", action="store_true", help="Print all display equations")
+    parser.add_argument("--footnotes", action="store_true", help="Print extracted footnotes")
     parser.add_argument("--references", action="store_true", help="Print extracted references")
     parser.add_argument("--cells", action="store_true", help="Query structured table cells with row/column/readback")
     parser.add_argument("--table", default=None, help="Table ID or label (e.g. tab_2 or 'Table 2') for --cells")
@@ -210,10 +218,15 @@ def main() -> int:
 
     entries = _load_index(work_dir, args.index)
     multi_paper = len({e.get("paper_id") for e in entries}) > 1
+    # Notes can share a source block ID. Leave ordinary anchor lookup pointed
+    # at the full evidence block while --footnotes shows each individual note.
+    notes = [e for e in entries if e.get("kind") == "footnote" and
+             (not args.paper or e.get("paper_id") == args.paper)]
+    entries = [e for e in entries if e.get("kind") != "footnote"]
     filtered = [e for e in entries if not args.paper or e.get("paper_id") == args.paper]
 
     if args.anchor:
-        by_key = {(e.get("paper_id", "paper_1"), e.get("anchor", "")): e for e in entries}
+        by_key = {(e.get("paper_id", "paper_1"), e.get("anchor", "")): e for e in [*entries, *notes]}
         default_pid = args.paper or "paper_1"
         found = 0
         for raw_a in args.anchor:
@@ -254,6 +267,19 @@ def main() -> int:
             print("No display equations indexed.")
             return 0
         for e in hits:
+            print(_format_entry(e, multi_paper))
+            print()
+        return 0
+
+    if args.footnotes:
+        hits = notes or [e for e in filtered if e.get("role") == "footnote"]
+        if args.page:
+            hits = [e for e in hits if any(span.get("page") in args.page
+                    for span in (e.get("source_spans") or [e]))]
+        if not hits:
+            print("No footnotes indexed.")
+            return 0
+        for e in hits[: args.max]:
             print(_format_entry(e, multi_paper))
             print()
         return 0

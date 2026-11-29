@@ -127,6 +127,29 @@ def _render_tables_html(tables: Sequence[Dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
+def _render_tables_markdown(tables: Sequence[Dict[str, Any]]) -> str:
+    if not tables:
+        return "# Extracted Tables\n\n(No tables extracted.)\n"
+    parts: List[str] = ["# Extracted Tables", ""]
+    for tab in tables:
+        cap = str(tab.get("caption") or tab.get("label") or tab["table_id"])
+        parts.append(f"## {tab['table_id']} ({tab.get('label') or tab['table_id']}): {cap} (Pages {tab.get('pages')})")
+        if tab.get("markdown"):
+            parts.append(str(tab["markdown"]).strip())
+        elif tab.get("is_image_table"):
+            parts.append(f"- **Status:** `{tab.get('status')}` (raster image table)")
+            if tab.get("crop_path"):
+                parts.append(f"- **Crop:** `{tab['crop_path']}`")
+            if tab.get("ocr_text"):
+                parts.append(f"- **OCR preview:** {tab['ocr_text']}")
+        else:
+            parts.append(f"- **Status:** `{tab.get('status')}`")
+        if tab.get("notes"):
+            parts.append(f"- **Notes:** {' '.join(str(n) for n in tab['notes'])}")
+        parts.append("")
+    return "\n".join(parts).rstrip() + "\n"
+
+
 def _build_compact_summary(doc_data: Dict[str, Any]) -> Dict[str, Any]:
     def _trim_sec(s: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -313,7 +336,7 @@ def run_parse_pipeline(
                     {
                         "code": "image_based_table",
                         "severity": "high",
-                        "pages": tab["pages"],
+                        "pages": tab["pages"], "table_id": tab["table_id"], "bbox": tab.get("bbox"),
                         "message": f"{tab['table_id']} ({tab.get('caption') or 'unlabeled'}) is a raster image table requiring OCR/vision review.",
                         "crop_path": tab.get("crop_path"),
                     }
@@ -381,6 +404,7 @@ def run_parse_pipeline(
     write_text_lf(out_path / "full_text.md", _render_markdown(doc_data))
     write_json_atomic(out_path / "tables.json", doc_data["tables"])
     write_text_lf(out_path / "tables.html", _render_tables_html(doc_data["tables"]))
+    write_text_lf(out_path / "tables.md", _render_tables_markdown(doc_data["tables"]))
     write_json_atomic(out_path / "formulas.json", doc_data["formulas"])
     return doc_data
 

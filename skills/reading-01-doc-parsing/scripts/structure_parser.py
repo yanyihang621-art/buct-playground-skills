@@ -154,8 +154,10 @@ def _extract_metadata(
                     if b["bbox"][1] < title_y - 5.0:
                         continue
                     t = b["text"].strip()
-                    if ABSTRACT_HEADING_RE.match(t) or re.match(
-                        r"^(?:1\.?\s+Introduction|I\.\s+Introduction|1\.?\s+引言)", t, re.IGNORECASE
+                    if (
+                        ABSTRACT_HEADING_RE.match(t)
+                        or _classify_heading(b, body_font_size) is not None
+                        or re.match(r"^(?:1\.?\s+Introduction|I\.\s+Introduction|1\.?\s+引言)", t, re.IGNORECASE)
                     ):
                         break
                     if b["bbox"][1] > title_y + 220.0:

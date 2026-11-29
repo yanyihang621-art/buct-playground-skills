@@ -32,7 +32,6 @@ from validate_output import _independent_word_recall
 
 _DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)")
 _ARXIV_RE = re.compile(r"\barXiv:\s*(\d{4}\.\d{4,5}(?:v\d+)?)\b", re.I)
-_YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
 _LIMIT_CUE_RE = re.compile(
     r"\b(?:limitation|limit(?:ed|s)?|drawback|future\s+work|not\s+reported|only\s+(?:on|produce|evaluate)|"
     r"fail(?:s|ed)?\s+to|outperform(?:s|ed)?\s+the\s+other|further\s+research|caveat|shortcoming)\b|"
@@ -57,56 +56,54 @@ def _file_sha256(path: Path) -> str:
 
 def _extract_identifiers(doc: Dict[str, Any]) -> Dict[str, str]:
     meta = doc.get("metadata", {}) or {}
-    front_texts = [str(meta.get("title") or ""), str(meta.get("abstract") or "")]
-    for blk in doc.get("blocks", [])[:15]:
-        if (blk.get("page") or 1) <= 2:
-            front_texts.append(blk.get("structured_text") or blk.get("text") or "")
-    for hf in doc.get("headers_footers", [])[:8]:
-        front_texts.append(hf.get("text") or "")
-    for m in doc.get("marginalia", [])[:8]:
-        front_texts.append(m.get("text") or "")
-    blob = "\n".join(front_texts)
+    # A citation in the abstract/body can name a different paper and year. Limit
+    # inferred bibliographic metadata to the publication imprint and cover.
+    imprint = [b.get("text") or "" for b in doc.get("blocks", [])
+               if b.get("role") == "publication_notice" and (b.get("page") or 1) == 1]
+    imprint += [h.get("text") or "" for h in doc.get("headers_footers", [])
+                if (h.get("page") or 1) == 1]
+    margins = [m.get("text") or "" for m in doc.get("marginalia", []) if (m.get("page") or 1) == 1]
+    cover = []
+    for block in doc.get("blocks", []):
+        if (block.get("page") or 1) > 1 or block.get("role") in ("abstract", "heading", "reference"):
+            break
+        line = (block.get("text") or "").strip()
+        if re.match(r"^(?:doi\s*:|https?://(?:dx\.)?doi\.org/|arxiv\s*:|published as |proceedings of |©)", line, re.I):
+            cover.append(line)
+    metadata_lines = imprint + margins + cover
+    blob = "\n".join(metadata_lines)
 
     doi = str(meta.get("doi") or "").strip()
-    if not doi:
-        m = _DOI_RE.search(blob)
-        if m:
-            doi = m.group(1).rstrip(".,;)]")
-
+    match = _DOI_RE.search(blob)
+    if not doi and match:
+        doi = match.group(1).rstrip(".,;)]")
     arxiv_id = str(meta.get("arxiv_id") or "").strip()
-    if not arxiv_id:
-        m = _ARXIV_RE.search(blob)
-        if m:
-            arxiv_id = m.group(1)
+    match = _ARXIV_RE.search(blob)
+    if not arxiv_id and match:
+        arxiv_id = match.group(1)
 
     version = str(meta.get("version") or "").strip()
-    if not version and arxiv_id:
-        mv = re.search(r"(v\d+)$", arxiv_id, re.I)
-        if mv:
-            version = mv.group(1)
+    match = re.search(r"(v\d+)$", arxiv_id, re.I)
+    if not version and match:
+        version = match.group(1)
 
     year = str(meta.get("year") or "").strip()
-    if not year:
-        for candidate in front_texts[2:]:
-            if re.search(
-                r"arXiv|published|submitted|accepted|copyright|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b",
-                candidate,
-                re.I,
-            ):
-                ym = _YEAR_RE.search(candidate)
-                if ym:
-                    year = ym.group(1)
-                    break
-        if not year and arxiv_id and len(arxiv_id) >= 4:
-            yy = int(arxiv_id[:2])
-            year = f"{1900 + yy if yy >= 90 else 2000 + yy}"
-
     venue = str(meta.get("venue") or "").strip()
-    if not venue:
-        for blk in doc.get("blocks", [])[:12]:
-            if blk.get("role") == "publication_notice":
-                venue = blk.get("text", "").strip()
-                break
+    publication = re.compile(r"(?:\b(?:published|accepted|conference|proceedings|copyright)\b|©)[^.;\n]{0,70}?"
+                             r"(?<!\d)((?:19|20)\d{2})(?!\d)", re.I)
+    for line in imprint + cover:
+        match = publication.search(line)
+        if match:
+            year = year or match.group(1)
+            if not venue and match.group(0).lower().startswith(("published", "proceedings", "conference")):
+                venue = match.group(0)
+            break
+    if not year and arxiv_id:
+        # The date printed next to a versioned stamp may be a later revision.
+        # Use the first-deposit year encoded in the actual identifier.
+        match = re.match(r"^(\d{2})(?:0[1-9]|1[0-2])\.\d{4,5}(?:v\d+)?$", arxiv_id, re.I)
+        if match:
+            year = str(2000 + int(match.group(1)))
 
     url = str(meta.get("url") or "").strip()
     return {
@@ -128,6 +125,9 @@ def _export_paper_artifacts(pid: str, doc: Dict[str, Any], doc_json_path: Path, 
     ids = _extract_identifiers(doc)
 
     block_by_id = {b["block_id"]: b for b in doc.get("blocks", []) if b.get("block_id")}
+    notes = doc.get("footnotes") or []
+    note_blocks = {span.get("block_id") for note in notes
+                   for span in note.get("source_spans", [note])}
     fig_caption_texts = {(b.get("text") or "").strip() for b in doc.get("blocks", []) if b.get("role") == "figure_caption"}
 
     lines: List[str] = [f"# {pid}: {title} (source: {Path(src_file).name}, {page_count} pages)", ""]
@@ -151,6 +151,7 @@ def _export_paper_artifacts(pid: str, doc: Dict[str, Any], doc_json_path: Path, 
     signals: Dict[str, List[str]] = {"limitations": [], "negations": [], "hedges": []}
     cur_sec: Optional[str] = "__init__"
 
+    table_map = {t["table_id"]: t for t in doc.get("tables", [])}
     for kind, eid, text, sec_id, page, bbox, native in source_elements(doc):
         clean_text = (text or "").replace("\x00", "?").strip()
         if not clean_text:
@@ -177,12 +178,14 @@ def _export_paper_artifacts(pid: str, doc: Dict[str, Any], doc_json_path: Path, 
             "text": clean_text,
             "bbox": bbox,
             "native_locator": native,
+            **({"caption": table_map[eid].get("caption"), "pages": table_map[eid].get("pages", [])}
+               if kind == "table" and eid in table_map else {}),
             "continuation_of": blk_info.get("continuation_of"),
             "continued_by": blk_info.get("continued_by"),
         })
 
         # Keep figure_text & publication_notice in index.json for provenance, skip from reader/*.md
-        if kind == "block" and role in {"figure_text", "publication_notice"}:
+        if kind == "block" and (role in {"figure_text", "publication_notice"} or eid in note_blocks):
             continue
 
         if kind == "block" and role not in {"reference", "heading", "title", "authors"}:
@@ -216,13 +219,32 @@ def _export_paper_artifacts(pid: str, doc: Dict[str, Any], doc_json_path: Path, 
             continue
 
         if kind == "block":
-            lines.append(f"[{eid}] {clean_text}")
+            ftag = f" footnote p{page}" if role == "footnote" and page is not None else (" footnote" if role == "footnote" else "")
+            lines.append(f"[{eid}{ftag}] {clean_text}")
         else:
             p_tag = f" p{page}" if page is not None else ""
             lines.append(f"[{eid}{p_tag}] {clean_text}")
         lines.append("")
 
-    # Also index headers/footers & footnotes so find.py can inspect them if needed
+    # A single PDF text block can contain several notes. Keep their original
+    # block anchors for verification and expose the finer boxes to readers.
+    if notes:
+        lines.extend(["## Footnotes", ""])
+    for ordinal, note in enumerate(notes, 1):
+        bid = note.get("block_id")
+        if not bid:
+            continue
+        spans = note.get("source_spans") or [note]
+        location = ", ".join(f"{span.get('block_id', bid)} p{span.get('page', '?')}" for span in spans)
+        marker = note.get("marker") or ""
+        anchor = f"fn_{ordinal}"
+        lines.append(f"[{anchor} footnote {marker} | {location}] {note.get('text', '')}")
+        index_entries.append({"kind": "footnote", "role": "footnote", "anchor": anchor, "block_id": bid,
+                              "paper_id": pid, "page": note.get("page"), "printed_page": note.get("printed_page"),
+                              "marker": marker, "source_spans": spans, "bbox": note.get("bbox"),
+                              "text": note.get("text", "")})
+
+    # Also index marginal entries so find.py can inspect them.
     for hf_idx, hf in enumerate(doc.get("headers_footers", []), start=1):
         htxt = (hf.get("text") or "").strip()
         if htxt:
@@ -538,6 +560,8 @@ def run_prepare(
     explicit_pdfs: Optional[Sequence[Path]] = None,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
+    input_dir, case_path = input_dir.resolve(), case_path.resolve()
+    work_dir, out_dir = work_dir.resolve(), out_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 

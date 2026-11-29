@@ -37,7 +37,10 @@ PUBLISHER_FOOTER_RE = re.compile(
     r"preprint\.|under\s+review\b|doi\s*:\s*10\.|issn\s+\d|all\s+rights\s+reserved)",
     flags=re.IGNORECASE,
 )
-FOOTNOTE_START_RE = re.compile(r"^(?:[*†‡§]|(?:\d{1,2}|[a-d])\s+[A-Z\u4e00-\u9fff]|Note\b)", flags=re.UNICODE)
+FOOTNOTE_START_RE = re.compile(
+    r"^(?:[*†‡§]|(?:\d{1,3}\s*(?:[A-Z][a-z]{1,}|[\u4e00-\u9fff]|https?://))|(?:[a-d]\s+[A-Z\u4e00-\u9fff])|Note\b)",
+    flags=re.UNICODE,
+)
 PAGE_NUM_ONLY_RE = re.compile(r"^[-–—\s]*(?:\d{1,4}|[ivxlc]{1,7}|Page\s+\d+(?:\s+of\s+\d+)?|第\s*\d+\s*页)[-–—\s]*$", re.IGNORECASE)
 SENTENCE_END_RE = re.compile(r"[.!?。！？:：]$")
 CONTINUATION_START_RE = re.compile(r"^(?:[a-z(,;]|and\b|or\b|where\b|which\b|that\b|[\u4e00-\u9fff])")
@@ -302,6 +305,30 @@ def _extract_raw_blocks_fitz(
     return raw_blocks, changes
 
 
+_RAISED_NOTE = re.compile(r"^\^\{(\d{1,3}|[*†‡a-z])\}")
+
+
+def _footnotes_in_block(block, printed_page):
+    """PDF engines can put several independent bottom notes in one text block."""
+    groups = []
+    for line in block.get("lines", []):
+        raised = _RAISED_NOTE.match(line.get("structured_text", ""))
+        if raised or not groups:
+            groups.append((raised[1] if raised else None, []))
+        groups[-1][1].append(line)
+    if not groups:  # OCR may provide a text block without geometrical lines.
+        groups.append((None, [{"text": block["text"], "bbox": block["bbox"]}]))
+    notes = []
+    for marker, lines in groups:
+        text, _ = dehyphenate_lines([line["text"] for line in lines])
+        box = round_bbox(bbox_union([line["bbox"] for line in lines]))
+        location = {"page": block["page"], "printed_page": printed_page,
+                    "block_id": block["block_id"], "bbox": box}
+        notes.append({**location, "marker": marker, "text": text, "raw_lines": [line["text"] for line in lines],
+                      "source_spans": [dict(location)]})
+    return notes
+
+
 def extract_ordered_blocks(
     pdf_path: str | Path,
     diagnostics: Dict[str, Any],
@@ -542,25 +569,26 @@ def extract_ordered_blocks(
 
             # Tag footnotes & assign per-page block IDs
             for b_idx, b in enumerate(page_ordered, start=1):
-                role = b.pop("preset_role", None) or "body"
-                if role == "body":
-                    by_mid = (b["bbox"][1] + b["bbox"][3]) / 2.0
-                    if (
-                        by_mid >= ph * 0.72
-                        and b["avg_font_size"] <= body_font_size * 0.88
-                        and FOOTNOTE_START_RE.match(b["text"])
-                    ):
-                        role = "footnote"
-                        footnotes.append(
-                            {
-                                "page": pnum,
-                                "printed_page": page_num_map.get(pnum),
-                                "bbox": b["bbox"],
-                                "text": b["text"],
-                            }
-                        )
-
                 b["block_id"] = f"p{pnum}_b{b_idx:02d}"
+                role = b.pop("preset_role", None) or "body"
+                by_mid = (b["bbox"][1] + b["bbox"][3]) / 2
+                in_note_band = by_mid >= ph * 0.72 and b["avg_font_size"] <= body_font_size * 0.88
+                if role == "body" and in_note_band:
+                    first_line = b.get("lines") or [{}]
+                    if FOOTNOTE_START_RE.match(b["text"]) or _RAISED_NOTE.match(first_line[0].get("structured_text", "")):
+                        role = "footnote"
+                        footnotes.extend(_footnotes_in_block(b, page_num_map.get(pnum)))
+                    elif (footnotes and footnotes[-1]["page"] == pnum - 1
+                          and footnotes[-1]["text"].endswith(("-", "‐", "\u00ad"))
+                          and re.match(r"^[a-z]", b["text"])
+                          and len(b["text"].split()) >= 3):
+                        # Retain each physical location when a hyphenated footnote resumes on the next page.
+                        role = "footnote"
+                        note = footnotes[-1]
+                        note["text"], _ = dehyphenate_lines([note["text"], b["text"]])
+                        note["raw_lines"].extend(line["text"] for line in b.get("lines", []))
+                        note["source_spans"].append({"page": pnum, "printed_page": page_num_map.get(pnum),
+                                                     "block_id": b["block_id"], "bbox": b["bbox"]})
                 b["role"] = role
                 b["printed_page"] = page_num_map.get(pnum)
                 b["section_id"] = None

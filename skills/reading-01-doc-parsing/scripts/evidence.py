@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, DecimalException
 import difflib
 import re
 import unicodedata
@@ -32,23 +33,22 @@ _HEDGE_EN_RE = re.compile(
 )
 _HEDGE_ZH_RE = re.compile(r"(?:可能|或许|推测|提示|似乎|似需|倾向|初步|假说|假设|潜在|预计|有望)")
 
-_NUM_RE = re.compile(r"(?<![A-Za-z0-9_^])[-+]?\d[\d,]*(?:\.\d+)?(?:[eE][-+]?\d+)?%?")
+_NUMBER = r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9_^])" + _NUMBER + r"%?")
 _MAG_NUM_RE = re.compile(
-    r"(?<![A-Za-z0-9_^])([-+]?\d[\d,]*(?:\.\d+)?)\s*"
-    r"(million|billion|thousand|百万|十亿|万|亿|[kKB]|M(?=\s*(?:iterations?|iters?|steps?|samples?|tokens?|epoches?|epochs?|examples?|params?|parameters?|次|步|条)\b|\b))",
-    re.I,
-)
-_POW10_RE = re.compile(r"([-+]?\d[\d,]*(?:\.\d+)?)\s*[×x*]\s*10\s*\^\s*\{?([-+]?\d+)\}?", re.I)
+    r"(?<![A-Za-z0-9_^])(" + _NUMBER + r")\s*(million\b|billion\b|thousand\b|百万|十亿|万|亿|"
+    r"[kKMB](?=\s*(?:iterations?|iters?|steps?|samples?|tokens?|epochs?|examples?|params?|parameters?|次|步|条)))", re.I)
+_POW10_RE = re.compile(r"(?<![\w.])(?:(" + _NUMBER + r")\s*[×x*]\s*)?10\s*\^\s*\{?([-+]?\d+)\}?")
 _IGNORED_NUM_CTX_RE = re.compile(
-    r"(?:paper_|sec_|tab_|fig_|eq_|p\d+_b\d+|page\s+\d+|p\.\s*\d+|§\s*\d+(?:\.\d+)*|"
+    r"(?:\b[\w.-]+\.(?:png|jpe?g|pdf|tiff?)\b|(?:paper|sec|tab|fig|eq)_\d+|p\d+_b\d+|page\s+\d+|p\.\s*\d+|§\s*\d+(?:\.\d+)*|"
     r"(?:Table|Figure|Fig\.|Section|Eq\.|Equation|图|表|第)\s*\d+|"
-    r"\[\d+(?:\s*,\s*\d+)*\]|\b(?:19|20)\d{2}[a-z]?\b)",
+    r"\[\d+(?:\s*,\s*\d+)*\])",
     re.I,
 )
 
 # Physical unit extraction (case-sensitive where needed, e.g. mW vs MW, mM vs M)
 _UNIT_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_])([-+]?\d[\d,]*(?:\.\d+)?)\s*"
+    r"(?<![A-Za-z0-9_])(" + _NUMBER + r")\s*"
     r"(GHz|MHz|kHz|Hz|ms|min|hrs?|s|nm|um|μm|mm|cm|m|ug|μg|mg|kg|g|kV|mV|V|mA|A|MW|kW|mW|W|GPa|MPa|kPa|Pa|atm|bar|torr|°C|℃|K|vol%|wt%|ppm|ppb|%|mM|μM|uM|M(?=\s|$)|keV|MeV|eV|kJ|MJ|J)(?![A-Za-z0-9_%℃])"
 )
 _UNIT_FAMILIES: Dict[str, Tuple[str, str]] = {
@@ -83,6 +83,22 @@ def normalize_text(text: str) -> str:
     s = re.sub(r"([A-Za-z])-\s+([A-Za-z])", r"\1\2", s)
     s = re.sub(r"\s+", " ", s.lower()).strip()
     return s
+
+
+def _quote_text(text: str) -> str:
+    # Preserve SI prefix case and typographic superscripts/subscripts in a verbatim claim.
+    text = unicodedata.normalize("NFC", text or "").translate(_LIGATURES)
+    text = re.sub(r"[\u00ad\u200b-\u200d\ufeff]", "", text)
+    text = re.sub(r"([A-Za-z])-\s+([A-Za-z])", r"\1\2", text)
+    return " ".join(text.split())
+
+
+def _contains_quote(text: str, quote: str) -> bool:
+    if quote not in text:
+        return False
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", quote):
+        return bool(re.search(r"(?<![\d.])" + re.escape(quote) + r"(?!\d|\.\d)", text))
+    return True
 
 
 def section_title_map(doc: Dict[str, Any]) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
@@ -206,7 +222,7 @@ class IndexStore:
             self.by_key[(pid, anc)] = item
             self.by_paper.setdefault(pid, []).append(item)
             item["_idx"] = idx
-            self.norm_texts.append(normalize_text(item.get("text", "")))
+            self.norm_texts.append(_quote_text(item.get("text", "")))
 
     def get(self, paper_id: str, anchor: str) -> Optional[Dict[str, Any]]:
         item = self.by_key.get((paper_id, anchor))
@@ -222,7 +238,7 @@ class IndexStore:
             nxt_anc = it.get("continued_by")
             nxt = self.get(pid, nxt_anc) if nxt_anc else (items[i + 1] if i + 1 < len(items) and items[i + 1].get("section_id") == it.get("section_id") else None)
             if nxt is not None:
-                joined = normalize_text(_join_continuation_text(it.get("text", ""), nxt.get("text", "")))
+                joined = _quote_text(_join_continuation_text(it.get("text", ""), nxt.get("text", "")))
                 pairs.append((it, nxt, joined))
         return pairs
 
@@ -256,7 +272,7 @@ def verify(quote: str, anchor: str, paper_id: str, index: Any) -> Dict[str, Any]
     """Verify a verbatim quote against index entries (and continuation spans) and relocate if needed."""
     store = index if isinstance(index, IndexStore) else IndexStore(index)
     pid, eid = parse_anchor(anchor, paper_id or "paper_1")
-    norm_q = normalize_text(quote)
+    norm_q = _quote_text(quote)
     target = store.get(pid, eid)
 
     is_table_or_num = (
@@ -274,11 +290,22 @@ def verify(quote: str, anchor: str, paper_id: str, index: Any) -> Dict[str, Any]
             "block_text": target.get("text", "") if target else "",
         }
 
+    relocated_from = None
+    if (target is not None and target.get("kind") == "table" and len(norm_q) >= 10 and
+            _contains_quote(_quote_text(target.get("caption") or ""), norm_q)):
+        # A caption and the grid are often separate PDF rectangles.
+        pages = target.get("pages") or [target.get("page")]
+        blocks = [b for b in store.by_paper[pid] if b.get("kind") == "block" and b.get("page") in pages
+                  and _contains_quote(store.norm_texts[b["_idx"]], norm_q)]
+        if len(blocks) == 1:
+            relocated_from = f"{pid}:{eid}"
+            target = blocks[0]
     if target is not None:
         t_norm = store.norm_texts[target["_idx"]]
-        if norm_q in t_norm:
+        if _contains_quote(t_norm, norm_q):
             return {
-                "match": "exact",
+                "match": "relocated" if relocated_from else "exact",
+                "relocated_from": relocated_from,
                 "paper_id": pid,
                 "anchor": target["anchor"],
                 "page": target.get("page"),
@@ -288,12 +315,9 @@ def verify(quote: str, anchor: str, paper_id: str, index: Any) -> Dict[str, Any]
             }
 
     candidates = list(store.by_paper.get(pid, []))
-    for other_pid, items in store.by_paper.items():
-        if other_pid != pid:
-            candidates.extend(items)
 
     for item in candidates:
-        if norm_q in store.norm_texts[item["_idx"]]:
+        if _contains_quote(store.norm_texts[item["_idx"]], norm_q):
             is_same_target = target is not None and item["_idx"] == target["_idx"]
             return {
                 "match": "exact" if is_same_target else "relocated",
@@ -307,23 +331,21 @@ def verify(quote: str, anchor: str, paper_id: str, index: Any) -> Dict[str, Any]
             }
 
     # Check cross-page / cross-column continuation pairs
-    paper_order = [pid] + [op for op in store.by_paper.keys() if op != pid]
-    for c_pid in paper_order:
-        for first, second, joined in store.continuation_pairs(c_pid):
-            if norm_q in joined:
-                at_endpoint = target is not None and target["_idx"] in (first["_idx"], second["_idx"])
-                chosen = target if at_endpoint else first
-                return {
-                    "match": "exact" if at_endpoint else "relocated",
-                    "relocated_from": None if at_endpoint else (f"{pid}:{eid}" if anchor else None),
-                    "paper_id": c_pid,
-                    "anchor": chosen["anchor"],
-                    "span_anchors": [first["anchor"], second["anchor"]],
-                    "page": chosen.get("page"),
-                    "section_id": chosen.get("section_id"),
-                    "section_title": chosen.get("section_title"),
-                    "block_text": _join_continuation_text(first.get("text", ""), second.get("text", "")),
-                }
+    for first, second, joined in store.continuation_pairs(pid):
+        if _contains_quote(joined, norm_q):
+            at_endpoint = target is not None and target["_idx"] in (first["_idx"], second["_idx"])
+            chosen = target if at_endpoint else first
+            return {
+                "match": "exact" if at_endpoint else "relocated",
+                "relocated_from": None if at_endpoint else (f"{pid}:{eid}" if anchor else None),
+                "paper_id": pid,
+                "anchor": chosen["anchor"],
+                "span_anchors": [first["anchor"], second["anchor"]],
+                "page": chosen.get("page"),
+                "section_id": chosen.get("section_id"),
+                "section_title": chosen.get("section_title"),
+                "block_text": _join_continuation_text(first.get("text", ""), second.get("text", "")),
+            }
 
     best_ratio = 0.0
     best_item: Optional[Dict[str, Any]] = None
@@ -351,7 +373,7 @@ def verify(quote: str, anchor: str, paper_id: str, index: Any) -> Dict[str, Any]
 
     if best_item is not None and best_ratio >= 0.90:
         return {
-            "match": "fuzzy",
+            "match": "near_match",
             "similarity": round(best_ratio, 3),
             "paper_id": best_item["paper_id"],
             "anchor": best_item["anchor"],
@@ -387,73 +409,32 @@ def _mag_factor(suf: str) -> float:
     return 1.0
 
 
-def _extract_numeric_tokens(text: str) -> List[str]:
-    if not text:
-        return []
-    cleaned = _IGNORED_NUM_CTX_RE.sub(" ", text)
-    nums: List[str] = []
-    for m in _MAG_NUM_RE.finditer(cleaned):
-        raw = m.group(1).replace(",", "")
-        try:
-            val = float(raw) * _mag_factor(m.group(2))
-            nums.append(f"{val:g}")
-        except ValueError:
-            pass
-    for m in _POW10_RE.finditer(cleaned):
-        try:
-            val = float(m.group(1).replace(",", "")) * (10.0 ** int(m.group(2)))
-            nums.append(f"{val:g}")
-        except ValueError:
-            pass
-    for m in _NUM_RE.finditer(cleaned):
-        raw = m.group(0).replace(",", "").rstrip("%")
-        if raw in {"+", "-", "."}:
-            continue
-        try:
-            val = float(raw)
-        except ValueError:
-            continue
-        nums.append(f"{val:g}")
-    return nums
+def _quantities(text: str):
+    cleaned = _IGNORED_NUM_CTX_RE.sub(" ", text.replace("−", "-"))
+    covered = []
+    for pattern in (_POW10_RE, _MAG_NUM_RE, _NUM_RE):
+        for match in pattern.finditer(cleaned):
+            if any(a <= match.start() < b for a, b in covered):
+                continue
+            raw = match.group(0)
+            try:
+                if pattern is _POW10_RE:
+                    value = Decimal((match[1] or "1").replace(",", "")).scaleb(int(match[2]))
+                elif pattern is _MAG_NUM_RE:
+                    value = Decimal(match[1].replace(",", "")) * Decimal(str(_mag_factor(match[2])))
+                else:
+                    value = Decimal(raw.rstrip("%").replace(",", ""))
+            except (ValueError, DecimalException):
+                continue
+            if pattern is not _NUM_RE:
+                covered.append(match.span())
+            yield raw, value
 
 
 def check_numbers(text: str, evidence_texts: Iterable[str]) -> List[str]:
-    """Return numeric values present in text but missing from all evidence texts (with magnitude equivalence)."""
-    if not text:
-        return []
-    ev_joined = " \n ".join(t for t in evidence_texts if t)
-    ev_nums = set(_extract_numeric_tokens(ev_joined))
-    ev_norm = normalize_text(ev_joined)
-    cleaned = _IGNORED_NUM_CTX_RE.sub(" ", text)
-
-    # Track spans covered by magnitude expressions (e.g. "100万" -> 1000000) so bare "100" isn't checked separately.
-    mag_spans: List[Tuple[int, int]] = []
-    missing: List[str] = []
-    for m in _MAG_NUM_RE.finditer(cleaned):
-        mag_spans.append(m.span())
-        raw = m.group(0)
-        try:
-            val = float(m.group(1).replace(",", "")) * _mag_factor(m.group(2))
-            canon = f"{val:g}"
-            if canon not in ev_nums and m.group(1).replace(",", "") not in ev_norm:
-                if raw not in missing:
-                    missing.append(raw)
-        except ValueError:
-            pass
-
-    for m in _NUM_RE.finditer(cleaned):
-        if any(s <= m.start() and m.end() <= e for s, e in mag_spans):
-            continue
-        raw = m.group(0)
-        canon = raw.replace(",", "").rstrip("%")
-        try:
-            norm_num = f"{float(canon):g}"
-        except ValueError:
-            continue
-        if norm_num not in ev_nums and canon.lstrip("+") not in ev_norm:
-            if raw not in missing:
-                missing.append(raw)
-    return missing
+    """Check complete quantities from cited text, including powers of ten and magnitude suffixes."""
+    numbers = {value for entry in evidence_texts if entry for _, value in _quantities(entry)}
+    return list(dict.fromkeys(raw for raw, value in _quantities(text or "") if value not in numbers))
 
 
 def _canonical_unit(unit_raw: str) -> Tuple[str, str]:
@@ -474,7 +455,7 @@ def _extract_num_units(text: str) -> List[Tuple[str, str, str]]:
     out: List[Tuple[str, str, str]] = []
     for m in _UNIT_PATTERN.finditer(text or ""):
         try:
-            num = f"{float(m.group(1).replace(',', '')):g}"
+            num = str(Decimal(m.group(1).replace(",", "")).normalize())
         except ValueError:
             continue
         fam, disp_unit = _canonical_unit(m.group(2))
@@ -490,14 +471,14 @@ def check_units(text: str, evidence_texts: Iterable[str]) -> List[Dict[str, Any]
     ev_pairs = _extract_num_units(ev_joined)
     if not ev_pairs:
         return []
-    ev_by_num_fam: Dict[Tuple[str, str], set[str]] = {}
+    ev_by_num: Dict[str, set[str]] = {}
     for num, fam, u in ev_pairs:
-        ev_by_num_fam.setdefault((num, fam), set()).add(u)
+        ev_by_num.setdefault(num, set()).add(u)
 
     mismatches: List[Dict[str, Any]] = []
     seen = set()
     for num, fam, u in _extract_num_units(text):
-        ev_units = ev_by_num_fam.get((num, fam))
+        ev_units = ev_by_num.get(num)
         if ev_units and u not in ev_units and (num, fam, u) not in seen:
             seen.add((num, fam, u))
             mismatches.append({

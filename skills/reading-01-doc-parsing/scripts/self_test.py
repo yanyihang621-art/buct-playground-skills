@@ -708,6 +708,7 @@ def run_self_test(out_dir: Path, compare_baseline: bool = False) -> Dict[str, An
     if compare_baseline:
         results["baseline_comparison"] = _run_baseline_comparison(t1_pdf, t2_pdf, t1_doc, t2_doc)
 
+    results["tests"]["quote_and_quantity_controls"] = _test_quote_and_quantity_checks()
     results["tests"]["t4_table_boundaries_and_sources"] = _test_page_boundaries_and_sources(out_dir, fixtures_dir)
     results["tests"]["t5_dehyphen_and_arxiv_stamp"] = _test_dehyphen_and_arxiv_stamp(out_dir, fixtures_dir)
     results["tests"]["t6_answer_verification_gates"] = _test_answer_verification_gates(out_dir, fixtures_dir)
@@ -715,6 +716,26 @@ def run_self_test(out_dir: Path, compare_baseline: bool = False) -> Dict[str, An
     results["all_passed"] = all(t.get("pass") for t in results["tests"].values())
     write_json_atomic(out_dir / "self_test_report.json", results)
     return results
+
+
+def _test_quote_and_quantity_checks():
+    from evidence import check_numbers, check_units, verify
+    from output_contract import field_conforms, pick_status_value
+
+    source = "The sensor did not exceed 28.5 mW in the second run."
+    entries = [{"paper_id": "paper_2", "anchor": "p1_b01", "kind": "block", "text": source, "page": 1}]
+    for changed in (source.replace("not ", ""), source.replace("mW", "MW"), source.replace("28.5", "28.6")):
+        assert verify(changed, "paper_2:p1_b01", "paper_1", entries)["match"] not in ("exact", "relocated")
+    assert verify(source, "paper_1:p1_b01", "paper_1", entries)["match"] == "unverified"
+    assert verify(source, "paper_2:p1_b01", "paper_1", entries)["match"] == "exact"
+    assert check_numbers("8", ["28.5"]) and check_numbers("1.000002", ["1.000003"])
+    assert check_numbers("100 million", ["100 samples"]) and check_numbers("2013", ["2015"])
+    assert not check_numbers("0.001", ["10^{−3}"]) and not check_numbers("image_table_p2_n3.png", [])
+    assert check_units("28.5 MW", [source]) and check_units("28.5 mW", ["28.5 Hz"])
+    spec = {"properties": {"status": {"enum": ["success", "unable"]}}}
+    assert pick_status_value(spec, "partial") == "unable"
+    assert not field_conforms({"type": "string", "minLength": 4}, "ab")
+    return {"pass": True}
 
 
 def main() -> int:

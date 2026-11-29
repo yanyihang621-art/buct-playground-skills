@@ -79,9 +79,10 @@ def query_cells(doc, *, table_id=None, page=None, row=None, column=None, value=N
 def readback_cells(result):
     """Re-extract original words whose centers lie in each matched cell bbox."""
     import fitz
-    import unicodedata
+    from evidence import _quote_text
+
     def normalize(text):
-        return "".join(unicodedata.normalize("NFKC", text).split())
+        return "".join(_quote_text(text).split())
     with fitz.open(result["source_file"]) as pdf:
         words = {}
         for hit in result["hits"]:

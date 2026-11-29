@@ -21,5 +21,15 @@
     }
   ],
   "case_status": "complete",
-  "status_reason": "Verified from Table 1 in example_paper.md."
+  "status_reason": "Verified from Table 1 in example_paper.md.",
+  "missing_information": [
+    {
+      "field": "temperature_uncertainty",
+      "reason": "not_reported",
+      "checked": [
+        "tab_1"
+      ],
+      "detail": "Table 1 reports the temperature set point. Its uncertainty is not given in the text or table."
+    }
+  ]
 }

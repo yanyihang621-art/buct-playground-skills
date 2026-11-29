@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 
@@ -132,6 +133,15 @@ def _shape_errors(value: Any, spec: Any, path: str, root: Any = None, depth: int
         for k, child in properties.items():
             if k in value:
                 errors.extend(_shape_errors(value[k], child, f"{path}.{k}", root=root, depth=depth + 1))
+    elif isinstance(value, str):
+        if len(value) < spec.get("minLength", 0) or len(value) > spec.get("maxLength", float("inf")):
+            errors.append(f"{path}: string length outside declared range")
+        if "pattern" in spec and re.search(spec["pattern"], value) is None:
+            errors.append(f"{path}: does not match declared pattern")
+    elif isinstance(value, (float, int)) and not isinstance(value, bool):
+        if (value < spec.get("minimum", float("-inf")) or value > spec.get("maximum", float("inf")) or
+                value <= spec.get("exclusiveMinimum", float("-inf")) or value >= spec.get("exclusiveMaximum", float("inf"))):
+            errors.append(f"{path}: number outside declared range")
     elif isinstance(value, list):
         if len(value) < spec.get("minItems", 0):
             errors.append(f"{path}: requires at least {spec['minItems']} items")
@@ -193,7 +203,7 @@ def pick_status_value(contract: Any, intent: str) -> str:
     """Pick a status string matching contract enum for success|partial|unable."""
     prefs = {
         "success": ("success", "completed", "complete", "ok", "done", "ready"),
-        "partial": ("partial", "partially_completed", "partial_success", "incomplete"),
+        "partial": ("partial", "partially_completed", "partial_success", "incomplete", "unverifiable", "unable", "refused", "failed"),
         "unable": ("unable", "refused", "unverifiable", "failed", "error", "partial", "partially_completed"),
     }.get(intent, ("partial",))
     specs = contract_specs(contract)
@@ -204,7 +214,8 @@ def pick_status_value(contract: Any, intent: str) -> str:
         for cand in prefs:
             if cand in lower_map:
                 return str(lower_map[cand])
-        return str(enum_vals[0])
+        # Some contracts have no honest enum for a partial or refused result.
+        return prefs[0]
     return prefs[0]
 
 

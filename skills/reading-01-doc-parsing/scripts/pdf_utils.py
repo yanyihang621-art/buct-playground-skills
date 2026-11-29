@@ -399,6 +399,12 @@ def dehyphenate_lines(
 
     for nxt in cleaned_lines[1:]:
         prev = out_parts[-1]
+        # A printed hyphen inside an HTTP URL belongs to the address. A wrap
+        # may precede either case, e.g. ".../Cloud-" + "TPU-pricing.html".
+        if re.search(r"https?://[^\s<>]*-$", prev, re.I) and re.match(r"^[A-Za-z0-9%]", nxt):
+            out_parts[-1] = prev + nxt
+            changes.append({"type": "url_line_join", "before": prev + "\n" + nxt, "after": out_parts[-1]})
+            continue
         m_prev = re.search(r"([A-Za-z]+)-$", prev)
         m_next = re.match(r"^([a-z][A-Za-z]*)(.*)$", nxt)
         if m_prev and m_next:

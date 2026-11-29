@@ -1,26 +1,18 @@
-# Local Validation & Baseline Comparison (`reading-01-doc-parsing`)
+# 公开材料与合成异常案例验收
 
-> **Disclaimer**: All measurements below come from local synthetic fixtures (`scripts/self_test.py`) and public research PDFs run locally for engineering regression testing. They do not represent official hidden test cases or competition scores.
+2026-11-29。使用阅读 01 官方提交 113235 对应的 Git 版本 0d953de 作为开发起点。原上传包的 outputs、results 两份资源均与 Git 的 21 个文件逐字节一致。官方最高终分为 59.3333。123888 的平台日志报告 JudgeUnavailable，本地对照将该版本列为独立一栏。
 
-## 1. Synthetic Regression Suite (`scripts/self_test.py --compare-baseline`)
+| 相同材料与检查项 | 59.3333 分版 | 交接时的上一轮本地对照（v3） | 本版 |
+|---|---:|---:|---:|
+| BERT 双栏、跨页脚注、表格与报告 | 2/5 | 3/5 | 5/5 |
+| Layer Normalization + Adam 的元数据、公式与读数 | 1/4 | 3/4 | 4/4 |
+| 跨页功率表、图像表与加密附件的闭合合同 | 2/4 | 3/4 | 4/4 |
+| 共 13 项，按条计数 | 5/13 | 9/13 | 13/13 |
 
-- **Command**: `PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/self_test.py --out-dir ../r01-selftest --compare-baseline`
-- **Result**: `all_passed: true` (`8/8` suites passing, including `5/5` fault-injection gates in `t6`)
+同一论文和相同问题经各版本公开入口运行，核对产出的答案、原页矩形与报告。每种配置每题运行一次计入上表。计数包含交付格式与复核便利性，未测官方模型的独立作答耗时、请求数或隐藏用例得分。旧版已经能从 BERT 原表读出两个 Dev F1 和正确差值，也能正确取出异常材料中的 28.5 mW。
 
-| Suite | Focus | Observed Result |
-|---|---|---|
-| `t1_two_column_paper` | XY-cut 2-col reading order, header/footer/marginalia/footnote isolation, dehyphenation, `_{}`/`^{}` & Symbol Greek, citations, provenance | `pass: true`, 20 blocks, provenance `42/42` (`1.0`), `pypdf` recall `0.9643`, `status: "success"` |
-| `t2_complex_tables` | `booktabs` + `cmidrule` 3-line multi-header (`Metrics / Precision\|Recall\|F1`), cross-page merge, image table crop | `pass: true`, 3 tables, `colspan="3"` HTML, `Table 2` merged `[1, 2]` (4 rows), `Table 3` cropped & `status: "partial"` |
-| `t3a_encrypted` | AES-256 encrypted PDF refusal | `pass: true`, `status: "refused"` |
-| `t3b_scanned` | Image-only scanned PDF handling | `pass: true`, `page_type: "scanned_no_text"`, `status: "unverifiable"` |
-| `t3c_garbled_and_disordered` | `\uFFFD`/PUA/`(cid:*)` garbled glyphs + non-monotonic printed pages (`3, 5, 4`) | `pass: true`, `["disordered_page_numbers", "garbled_font_cid"]`, `status: "partial"` |
-| `t4_table_boundaries_and_sources` | Page-bottom/top continuations, unit case sensitivity (`mW` vs `MW`), multi-source isolation, live `--readback`, closed schema | `pass: true`, `page_2_cell_readback: "92.7"`, `wrong_unit_hits: 0`, closed keys `["answer", "case_id", "status"]` |
-| `t5_dehyphen_and_arxiv_stamp` | Vocab-aware dehyphenation (`re-sult` -> `result` while keeping `fine-tuned`/`task-specific`), vertical arXiv stamp exclusion, publisher footer isolation | `pass: true`, `title: "Accurate Scientific Layout Parsing"`, `headers_footers: 1` |
-| `t6_answer_verification_gates` | Early `incomplete` checkpoint -> 7-check `finalize.py` -> 5 negative fault injections (forged quote, `mW`/`MW`, wrong table quadruple, unfilled required field, closed schema) | `pass: true`, all 5 negative gates caught (`must_fix_count == 1`), clean digital PDF reaches `case_status: "complete"` / `status: "success"` |
+- BERT 第 7 页，表 2 的单模型 Base 与 Large 在 Dev 上的 F1 分别为 88.5 与 90.9，差值 2.4。表 2、3、4 依双栏顺序出现。15 条独立脚注保留标号、页码和坐标，脚注 4 横跨物理第 3、4 页。[原论文](https://aclanthology.org/N19-1423/)
+- 两份 arXiv 论文分别恢复标题与作者。Adam 首页给出 ICLR 2015；第 2 页可核 α、β₁、β₂、ε。Layer Normalization 表 3 的 SICK(r) 指定单元格在物理第 8 页读回 0.848。[Adam](https://arxiv.org/abs/1412.6980) · [Layer Normalization](https://arxiv.org/abs/1607.06450)
+- 合成报告跨页表输出 Node-C 的 28.5 mW。闭合结果只含要求的五个字段，状态为 partial；加密附录有拒读记录，图片表有实际裁剪及复核位置。把 mW 改为 MW、换到另一篇论文的引文、使用无依据的数值、调换模型成绩、改算式或撤掉操作数证据，均会触发严格检查。
 
-## 2. Raw Single-Stream Baseline vs Skill (`t1` & `t2`)
-
-- **Header/footer leaks into body**: Raw `fitz.get_text("text")` = `2` -> Skill = `0`
-- **Subscript/superscript structure**: Raw = `false` -> Skill = `true` (`H_{2}O`, `Fe^{3+}`, `10^{-3}`)
-- **Block provenance `bbox`**: Raw = `0` -> Skill = `20`
-- **Structured tables**: Raw = `0` -> Skill = `3` (with multi-level `col_paths`, cross-page merge, image-table crop)
+用 `python -B scripts/self_test.py --out-dir /tmp/r01-test --compare-baseline` 可重跑随包合成样例和证据反例。真实论文的复核应使用对应版本 PDF 及物理页码，分清出版年与 arXiv 修订年，并同时查看单元格原值和行列归属。
