@@ -19,8 +19,8 @@ queries:
     parameters: ["source_id"]
     description: "Retrieve all substantive relations of a given paper with paragraph locators, conditions, and verbatim quotes."
   - id: "path_search"
-    parameters: ["entity_a", "entity_b", "max_hops (default 3)", "source_id (optional)"]
-    description: "Find shortest grounded paths between two entities with full per-edge provenance."
+    parameters: ["entity_a", "entity_b", "max_hops (default 3)", "source_id (optional)", "direction (forward|either)", "path_mode (observed|evidence_map)"]
+    description: "For a directed empirical chain use forward and observed. For exploratory connectivity use evidence_map and inspect the source, strength, polarity and traversal direction of every step."
   - id: "conflict_and_boundary_audit"
     parameters: ["source_id (optional)"]
     description: "Inspect intra-paper/cross-paper contradictions, evidence_strength distribution, boundary statements, and uncertainties."

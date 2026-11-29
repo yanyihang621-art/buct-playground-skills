@@ -26,7 +26,10 @@
 ```bash
 export PYTHONDONTWRITEBYTECODE=1
 python3 -B scripts/self_test.py --out-dir ../local_r15_test
+python3 -B -m unittest discover -s scripts -p "test_*.py" -v
 ```
+
+按案例核对查询时，`direction=forward` 检验指定方向，`path_mode=observed` 只使用同篇论文内有直接肯定证据的步骤。`evidence_map` 可探索跨篇连接，返回结果中保留每步的证据类型和论文归属。JATS 表格行、图注和公式可以直接按文件名及 XPath 回查。
 
 ## 依赖与限制
 

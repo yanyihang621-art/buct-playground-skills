@@ -154,7 +154,6 @@ def run_all_tests(out_root: Path) -> Dict[str, Any]:
         ET.fromstring((t1_o / "kg.graphml").read_text(encoding="utf-8"))
     except Exception:
         gml_ok = False
-    q_rev = next(q for q in kg1["executed_queries"] if False) if "executed_queries" in kg1 else None
     exec_q1 = json.loads((t1_o / "executed_queries.json").read_text(encoding="utf-8"))["queries"]
     q_fwd = next(q for q in exec_q1 if q["query_id"] == "q_probe_fwd")
     q_rev = next(q for q in exec_q1 if q["query_id"] == "q_probe_rev")
@@ -310,25 +309,21 @@ def run_all_tests(out_root: Path) -> Dict[str, Any]:
     })
     run_finalize(case6, t6_w, t6_o)
     rep_f3 = json.loads((t6_w / "validation_report.json").read_text(encoding="utf-8"))
-    faults_caught["hedge_dropped"] = any(w["code"] == "hedge_dropped" for w in rep_f3["warnings"])
+    invalid_graph = json.loads((t6_o / "kg.json").read_text(encoding="utf-8"))
+    faults_caught["hedge_dropped"] = any(w["code"] == "hedge_dropped" for w in rep_f3["must_fix"]) and not invalid_graph["edges"]
 
     # F4: encrypted PDF honest unable degradation
-    try:
-        import fitz  # type: ignore
-        t7_in, t7_w, t7_o = out_root / "t7_in", out_root / "t7_w", out_root / "t7_out"
-        t7_in.mkdir(parents=True, exist_ok=True)
-        doc = fitz.open()
-        p = doc.new_page()
-        p.insert_text((72, 72), "Secret")
+    import fitz  # type: ignore
+    t7_in, t7_w, t7_o = out_root / "t7_in", out_root / "t7_w", out_root / "t7_out"
+    t7_in.mkdir(parents=True, exist_ok=True)
+    with fitz.open() as doc:
+        doc.new_page().insert_text((72, 72), "Synthetic protected fixture")
         doc.save(str(t7_in / "locked.pdf"), encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="o", user_pw="u")
-        doc.close()
-        case7 = t7_in / "case.json"
-        write_json_atomic(case7, {"case_id": "r15_enc"})
-        run_prepare(t7_in, case7, t7_w, t7_o)
-        res7 = json.loads((t7_o / "result.json").read_text(encoding="utf-8"))
-        faults_caught["encrypted_pdf_unable"] = res7["status"] == "unable"
-    except Exception:
-        faults_caught["encrypted_pdf_unable"] = True
+    case7 = t7_in / "case.json"
+    write_json_atomic(case7, {"case_id": "r15_enc"})
+    run_prepare(t7_in, case7, t7_w, t7_o)
+    res7 = json.loads((t7_o / "result.json").read_text(encoding="utf-8"))
+    faults_caught["encrypted_pdf_unable"] = res7["status"] == "unable"
 
     assert all(faults_caught.values()), f"Fault checks failed: {faults_caught}"
     results["t6_fault_injection"] = {"passed": True, "faults": faults_caught}

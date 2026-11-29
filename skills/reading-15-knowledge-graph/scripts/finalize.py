@@ -102,7 +102,7 @@ def _audit_deliverables(
         if pat.search(serialized):
             must_fix.append({"code": "placeholder_found", "message": f"Placeholder matching {pat.pattern}"})
 
-    # 5. >= 3 distinct replayable evidence-backed queries covering graph sources
+    # An evidenced null result or a reported disagreement can answer a real question.
     answered = set()
     covered_sources = set()
     for q in queries:
@@ -122,7 +122,10 @@ def _audit_deliverables(
                 ev.extend(rows)
         for path in replay.get("paths", []):
             ev.extend(path)
-        if ev and replay.get("answer_status") == "supported":
+        if ev and replay.get("answer_status") in {
+            "supported", "negative_evidence_only", "indirect_evidence_only",
+            "mixed_observations", "evidence_map_only", "single_source_scope",
+        }:
             answered.add(json.dumps({k: v for k, v in params.items() if v is not None}, sort_keys=True))
             covered_sources.update(row["source_id"] for row in ev if isinstance(row, dict) and row.get("source_id"))
 
@@ -150,10 +153,6 @@ def _audit_deliverables(
         dropped = [n["node_id"] for n in base_kg.get("nodes", []) if n["node_id"] not in cur_nids]
         if dropped:
             must_fix.append({"code": "base_node_ids_dropped", "dropped": dropped[:10], "message": "Incremental update dropped base_kg node IDs."})
-
-    # 8. Ensure answer.json empty placeholders never mask computed KG arrays
-    if kg.get("nodes") and isinstance(result.get("nodes"), list) and len(result["nodes"]) == 0:
-        must_fix.append({"code": "empty_kg_projection", "message": "result.json['nodes'] is empty despite non-empty kg.json."})
 
     return must_fix
 
@@ -221,11 +220,15 @@ def _assemble_result(
         intent = "partial"
     else:
         intent = "success"
-    if ans_status in ("unable", "unverifiable", "refused", "partial"):
-        intent = ans_status if ans_status in ("unable", "partial") else "unable"
-    elif ans_status == "success" and not must_fix and has_edges and not kg_unreadable:
-        intent = "success"
+    if ans_status in ("unable", "unverifiable", "refused"):
+        intent = "unable"
+    elif ans_status == "partial" and intent == "success":
+        intent = "partial"
     status_val = pick_status_value(contract, intent)
+    catalog["uncertainties"] = list(kg.get("uncertainties", [])) + ans_uncertainties
+    status_reason = (answer_data or {}).get("status_reason")
+    if isinstance(status_reason, str) and status_reason.strip():
+        catalog["status_reason"] = status_reason.strip()
 
     result: Dict[str, Any] = {}
     if not closed:
@@ -248,39 +251,40 @@ def _assemble_result(
         if kg.get("incremental_changelog") is not None:
             result["incremental_changelog"] = kg["incremental_changelog"]
 
-    # Fill contract-declared fields cleanly without clashing with custom shapes
+    # Output identity, state and graph projections are owned by the checked run.
+    # A case may give a familiar field name a different schema that needs a written answer.
     for key, spec in specs.items():
-        if key in ans_fields:
-            aval = ans_fields[key]
-            if key in catalog and catalog[key] not in (None, [], {}) and aval in (None, [], "", {}):
-                pass
-            else:
-                result[key] = aval
-                continue
         if key == "case_id":
             result[key] = case_id
             continue
         if key == "status":
             result[key] = status_val
             continue
-        if key in catalog and catalog[key] is not None:
+        if key in catalog and (catalog[key] is not None or allows_null(spec, contract)):
             val = catalog[key]
             if field_conforms(spec, val, contract):
                 result[key] = val
+                continue
             elif not closed and key in result:
                 # Preserve KG data under kg_<key> if contract gave <key> a custom shape
                 result[f"kg_{key}"] = result.pop(key)
-        if key not in result and key in required:
-            result[key] = None if allows_null(spec, contract) else ([] if isinstance(spec, dict) and spec.get("type") == "array" else "")
+        if key in ans_fields:
+            result[key] = ans_fields[key]
+        if key in required and (key not in result or isinstance(result[key], str) and not result[key].strip()):
+            must_fix.append({"code": "missing_case_answer", "field": key,
+                             "message": f"Supply the requested {key!r} from the paper or explain the evidence gap."})
+            result.setdefault(key, None)
 
     if not closed:
         for k, v in ans_fields.items():
-            if k not in result:
+            if k not in result and k not in catalog and k not in ("case_id", "status"):
                 result[k] = v
     else:
         allowed = set(specs.keys())
         result = {k: v for k, v in result.items() if k in allowed}
 
+    if must_fix and intent == "success" and "status" in result:
+        result["status"] = pick_status_value(contract, "partial")
     return result
 
 
@@ -316,7 +320,7 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path, base_kg_path: O
     if must_fix:
         # Downgrade status if post-assembly audit caught issues
         contract = case_data.get("output_contract")
-        if "status" in result:
+        if "status" in result and kg.get("status") not in ("unverifiable", "refused"):
             result["status"] = pick_status_value(contract, "partial")
 
     write_json_atomic(out_dir / "result.json", result)

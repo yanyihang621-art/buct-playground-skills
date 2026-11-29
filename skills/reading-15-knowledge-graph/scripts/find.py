@@ -108,7 +108,7 @@ def main() -> int:
             if args.paper and p["source_id"] != args.paper:
                 continue
             for n in p.get("xml_reference_notes", []):
-                print(f"[{p['source_id']} | {n['kind']} {n['id']}] {n['text']}")
+                print(f"[{p['source_id']} | {n['anchor']} | {n['kind']} {n['id']}] {n['text']}")
         return 0
 
     entries: List[Dict[str, Any]] = _load_json(work_dir / "index.json")

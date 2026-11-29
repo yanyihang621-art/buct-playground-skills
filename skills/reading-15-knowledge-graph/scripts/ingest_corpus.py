@@ -206,38 +206,47 @@ def _extract_jats_xml_notes(xml_path: Path) -> List[Dict[str, str]]:
     """Extract tables, figure captions, and tex-math formulas from JATS XML for cross-checking."""
     notes: List[Dict[str, str]] = []
     try:
-        root = ET.fromstring(xml_path.read_text(encoding="utf-8", errors="replace"))
+        root = ET.parse(xml_path).getroot()
     except ET.ParseError:
         return notes
     for el in root.iter():
         el.tag = el.tag.rsplit("}", 1)[-1]
 
-    for tw in root.findall(".//table-wrap"):
-        tid = tw.get("id") or f"xml_tab_{len(notes) + 1}"
-        cap = "".join(tw.findtext("caption") or "").strip()
-        rows_txt: List[str] = []
-        for tr in tw.findall(".//tr"):
-            cells = [re.sub(r"\s+", " ", "".join(c.itertext())).strip() for c in tr if c.tag in ("th", "td")]
-            if cells:
-                rows_txt.append(" | ".join(cells))
-        if rows_txt or cap:
-            notes.append({
-                "kind": "xml_table",
-                "id": tid,
-                "text": (f"{cap}: " if cap else "") + " ; ".join(rows_txt[:15]),
-            })
+    paths = {root: "/" + root.tag}
+    for parent in root.iter():
+        counts = {}
+        for child in parent:
+            counts[child.tag] = counts.get(child.tag, 0) + 1
+            paths[child] = f"{paths[parent]}/{child.tag}[{counts[child.tag]}]"
 
+    def record(el, kind, display_id, text, **context):
+        if text:
+            notes.append({"kind": kind, "id": display_id, "text": text,
+                          "xml_file": xml_path.name, "xml_path": paths[el],
+                          "anchor": f"{xml_path.name}#{paths[el]}", **context})
+
+    # A caption or a row can be quoted without implicitly claiming access to image pixels.
+    for table in root.findall(".//table-wrap"):
+        tid = table.get("id") or paths[table]
+        caption = table.find("caption")
+        if caption is not None:
+            record(caption, "xml_table_caption", tid, _jats_element_text(caption))
+        headers = []
+        for index, row in enumerate(table.findall(".//tr"), 1):
+            cells = [el for el in row if el.tag in ("th", "td")]
+            if not cells:
+                continue
+            text = " | ".join(_jats_element_text(el) for el in cells)
+            if all(el.tag == "th" for el in cells):
+                headers.append(text)
+            record(row, "xml_table", f"{tid} row {index}", text,
+                   table_id=tid, column_context=" / ".join(headers))
     for fig in root.findall(".//fig"):
-        fid = fig.get("id") or f"xml_fig_{len(notes) + 1}"
-        cap = re.sub(r"\s+", " ", "".join((fig.find("caption") or fig).itertext())).strip()
-        if cap:
-            notes.append({"kind": "xml_figure", "id": fid, "text": cap})
-
-    for idx, tm in enumerate(root.findall(".//tex-math"), start=1):
-        txt = re.sub(r"\s+", " ", "".join(tm.itertext())).strip()
-        if txt:
-            notes.append({"kind": "xml_formula", "id": tm.get("id") or f"xml_eq_{idx}", "text": txt})
-
+        caption = fig.find("caption")
+        if caption is not None:
+            record(caption, "xml_figure", fig.get("id") or paths[fig], _jats_element_text(caption))
+    for formula in root.findall(".//tex-math"):
+        record(formula, "xml_formula", formula.get("id") or paths[formula], _jats_element_text(formula))
     return notes
 
 
@@ -517,7 +526,7 @@ def _read_paper(fpath: Path, sid: str, out_p: Path, ocr_mode: str, jats_index: b
             "doi": pm.get("doi") or "not_reported",
             "year": pm.get("year") or "not_reported",
             "license": "not_reported",
-            "status": "success" if paras else "unverifiable",
+            "status": "success" if paras or xml_notes else "unverifiable",
             "location_type": "jats_paragraph_id",
             "paragraphs": paras,
             "tables": [],
@@ -651,7 +660,8 @@ def _read_manifest(parent: Path, root: Path, out: Path, ocr: str) -> List[Dict[s
         return str(entry.get("source_id") or entry.get("paper_id") or entry.get("id") or f"paper_{index}")
 
     def _canon_doi(val: Any) -> str:
-        return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", str(val or "").strip().casefold())
+        raw = str(val or "").strip().casefold()
+        return "" if raw in {"not_reported", "unknown", "n/a"} else re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", raw)
 
     for index, entry in enumerate(entries, start=1):
         sid = _entry_sid(entry, index)
@@ -687,24 +697,31 @@ def _read_manifest(parent: Path, root: Path, out: Path, ocr: str) -> List[Dict[s
                     probe_doi = _canon_doi(raw_probe.get("doi"))
             except (OSError, ValueError):
                 pass
-        for idx0, entry in enumerate(entries):
-            if idx0 in matched_entry_idxs:
-                continue
-            esid = _entry_sid(entry, idx0 + 1)
-            edoi = _canon_doi(entry.get("doi"))
-            role_val = str(entry.get("role") or esid).casefold()
-            if (probe_sid and esid == probe_sid) or (probe_doi and edoi and edoi == probe_doi) or role_hint in role_val:
-                chosen_sid = esid
-                matched_entry_idxs.add(idx0)
+        candidates = [(idx, e) for idx, e in enumerate(entries) if idx not in matched_entry_idxs
+                      and not (probe_doi and _canon_doi(e.get("doi")) and _canon_doi(e["doi"]) != probe_doi)]
+        # A filename describes the package role. A matching DOI identifies the paper.
+        for criterion in ("doi", "id", "role"):
+            matches = []
+            for idx, entry in candidates:
+                esid = _entry_sid(entry, idx + 1)
+                tests = {"doi": bool(probe_doi and _canon_doi(entry.get("doi")) == probe_doi),
+                         "id": bool(probe_sid and esid == probe_sid),
+                         "role": role_hint in str(entry.get("role") or esid).casefold()}
+                if tests[criterion]:
+                    matches.append((idx, esid))
+            if len(matches) == 1:
+                idx, chosen_sid = matches[0]
+                matched_entry_idxs.add(idx)
                 break
         if chosen_sid is None:
             pos_idx = 0 if role_hint == "primary" else 1
-            if pos_idx < len(entries) and pos_idx not in matched_entry_idxs:
+            if any(idx == pos_idx for idx, _ in candidates):
                 chosen_sid = _entry_sid(entries[pos_idx], pos_idx + 1)
                 matched_entry_idxs.add(pos_idx)
         by_file[path] = chosen_sid or default_sid
 
     xml_meta_notes: Dict[str, List[Dict[str, str]]] = {}
+    xml_doi_by_file = {}
     for xp in parent.glob("*.xml"):
         if not xp.is_file():
             continue
@@ -717,6 +734,7 @@ def _read_manifest(parent: Path, root: Path, out: Path, ocr: str) -> List[Dict[s
             xdoi = _canon_doi("".join(doi_el.itertext())) if doi_el is not None else ""
             if xdoi:
                 xml_meta_notes[f"doi:{xdoi}"] = xnotes
+            xml_doi_by_file[xp.name] = xdoi
             xml_meta_notes[f"file:{xp.name}"] = xnotes
         except Exception:
             pass
@@ -725,14 +743,11 @@ def _read_manifest(parent: Path, root: Path, out: Path, ocr: str) -> List[Dict[s
         cdoi = _canon_doi(doi)
         if cdoi and f"doi:{cdoi}" in xml_meta_notes:
             return xml_meta_notes[f"doi:{cdoi}"]
-        if src_name == "primary-material.json" and "file:primary-publisher.xml" in xml_meta_notes:
-            return xml_meta_notes["file:primary-publisher.xml"]
-        if src_name == "secondary-material.json" and "file:secondary-publisher.xml" in xml_meta_notes:
-            return xml_meta_notes["file:secondary-publisher.xml"]
-        if ("primary" in sid.casefold() or sid == "paper_1") and "file:primary-publisher.xml" in xml_meta_notes:
-            return xml_meta_notes["file:primary-publisher.xml"]
-        if ("secondary" in sid.casefold() or sid == "paper_2") and "file:secondary-publisher.xml" in xml_meta_notes:
-            return xml_meta_notes["file:secondary-publisher.xml"]
+        for role, default in (("primary", "paper_1"), ("secondary", "paper_2")):
+            name = f"{role}-publisher.xml"
+            role_matches = src_name == f"{role}-material.json" or (not src_name and (role in sid.casefold() or sid == default))
+            if role_matches and (not cdoi or xml_doi_by_file.get(name) in (None, "", cdoi)):
+                return xml_meta_notes.get("file:" + name, [])
         return []
 
     papers: List[Dict[str, Any]] = []
@@ -741,6 +756,11 @@ def _read_manifest(parent: Path, root: Path, out: Path, ocr: str) -> List[Dict[s
         parsed_sid = rec["source_id"]
         sid = default_sid if default_sid in by_id else parsed_sid
         entry = by_id.get(sid, {})
+        file_doi, manifest_doi = _canon_doi(rec.get("doi")), _canon_doi(entry.get("doi"))
+        if file_doi and manifest_doi and file_doi != manifest_doi:
+            rec["uncertainties"].append({"code": "source_metadata_conflict", "source_id": sid,
+                                         "message": f"File DOI {file_doi} differs from manifest DOI {manifest_doi}. File metadata retained."})
+            entry = {}
         for key in ("doi", "title", "year", "license"):
             if entry.get(key):
                 rec[key] = entry[key]
@@ -881,6 +901,7 @@ def ingest_corpus(
     out_dir: str | Path,
     case_path: Optional[str | Path] = None,
     ocr_mode: str = "auto",
+    base_kg_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Resolve the case inventory first, preserve per-paper isolation, and deduplicate multi-format copies."""
     source = Path(input_path).resolve()
@@ -911,7 +932,9 @@ def ingest_corpus(
             and p.resolve().is_relative_to(root)
         ]
 
-    files = sorted({f for f in files if f.suffix.lower() in PAPER_EXTENSIONS and f.name.lower() not in IGNORE_FILES})
+    base_path = Path(base_kg_path).resolve() if base_kg_path else None
+    files = sorted({f for f in files if f.suffix.lower() in PAPER_EXTENSIONS
+                    and f.name.lower() not in IGNORE_FILES and f.resolve() != base_path})
     manifests = sorted({f.parent for f in files if f.name == "corpus-manifest.json"})
     if not manifests:
         manifests = sorted({f.parent for f in files if f.name in {"primary-material.json", "secondary-material.json"}})
@@ -925,7 +948,7 @@ def ingest_corpus(
         loose = [
             f for f in files
             if f.relative_to(root).as_posix() not in already_read
-            and f.name not in {"corpus-manifest.json", "material.json", "secondary-publisher.xml"}
+            and f.name not in {"corpus-manifest.json", "material.json", "primary-publisher.xml", "secondary-publisher.xml"}
         ]
     else:
         loose = [] if manifests else files

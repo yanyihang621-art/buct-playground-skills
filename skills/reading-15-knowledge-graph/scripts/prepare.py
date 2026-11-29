@@ -102,7 +102,16 @@ def _export_paper_reader(paper: Dict[str, Any], work_dir: Path) -> Tuple[Dict[st
         lines.append("## XML Reference Notes (Tables / Figures / TeX Formulas from JATS)")
         lines.append("")
         for note in paper["xml_reference_notes"]:
-            lines.append(f"- [{note['kind']} `{note['id']}`] {note['text']}")
+            locator = note["anchor"]
+            header = note.get("column_context")
+            lines.append(f"- [{locator}] {note['id']}: {note['text']}" + (f" (headers: {header})" if header else ""))
+            index_entries.append({
+                "paper_id": sid, "anchor": locator, "location_type": note["kind"],
+                "kind": "table" if note["kind"] == "xml_table" else "paragraph", "page": None,
+                "section_id": note.get("table_id", locator), "section_title": note["id"],
+                "text": note["text"], "native_locator": locator, "xml_file": note["xml_file"],
+                "xml_path": note["xml_path"], "column_context": header,
+            })
         lines.append("")
 
     for sec, cnt in sec_counts.items():
@@ -228,6 +237,7 @@ def run_prepare(
         work_dir / "ingested",
         case_path=case_path if case_path.is_file() else None,
         ocr_mode=ocr_mode,
+        base_kg_path=base_kg_path,
     )
 
     all_index: List[Dict[str, Any]] = []
@@ -272,10 +282,10 @@ def run_prepare(
     write_json_atomic(out_dir / "result.json", skeleton)
 
     auto_kg_keys = {
-        "sources_manifest", "nodes", "edges", "entities", "relations",
+        "case_id", "status", "sources_manifest", "nodes", "edges", "entities", "relations",
         "merge_decisions", "do_not_merge_records", "conflicts", "boundary_records",
         "executed_queries", "queries", "sources", "evidence", "provenance",
-        "artifacts", "graphml", "markdown", "uncertainties", "incremental_changelog",
+        "artifacts", "graphml", "markdown", "uncertainties", "incremental_changelog", "abbreviation_definitions",
     }
     ans_skeleton = {
         k: v for k, v in build_skeleton(contract, case_id, status_intent="success").items()

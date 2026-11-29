@@ -27,10 +27,15 @@ _NEG_ZH_RE = re.compile(r"(?:未|不(?!可逆|同|确定|变性|变量|稳定|�
 
 _HEDGE_EN_RE = re.compile(
     r"\b(?:may|might|could|suggest(?:s|ed|ing)?|likely|possibly|perhaps|appear(?:s|ed)?\s+to|"
-    r"seem(?:s|ed)?\s+to|hypothesiz(?:e|es|ed)|indicat(?:e|es|ed)|potential(?:ly)?|tentative(?:ly)?)\b",
+    r"seem(?:s|ed)?\s+to|hypothesiz(?:e|es|ed)|potential(?:ly)?|tentative(?:ly)?)\b",
     re.I,
 )
 _HEDGE_ZH_RE = re.compile(r"(?:可能|或许|推测|提示|似乎|似需|倾向|初步|假说|假设|潜在|预计|有望)")
+_PHYSICAL_POTENTIAL = re.compile(
+    r"\b(?:action|membrane|zeta|redox|oxidation|reduction|electrode|electrochemical|chemical|"
+    r"electric(?:al)?|electrostatic|surface|gravitational|applied|resting|field|contact|junction)"
+    r"[ -]+potentials?\b|\bpotentials?[ -]+(?:energy|difference|barrier|well|gradient|profile|field|drop)s?\b|"
+    r"\bpotential\s+(?:of\s+)?[+−-]?\d+(?:\.\d+)?\s*(?:[mkμu]?V|volts?)\b", re.I)
 
 _NUM_RE = re.compile(r"(?<![A-Za-z0-9_^])[-+]?\d[\d,]*(?:\.\d+)?(?:[eE][-+]?\d+)?%?")
 _MAG_NUM_RE = re.compile(
@@ -263,7 +268,9 @@ def verify(quote: str, anchor: str, paper_id: str, index: Any) -> Dict[str, Any]
         (target is not None and target.get("kind") == "table")
         or bool(re.search(r"\d", norm_q))
     )
-    if not norm_q or (len(norm_q) < 12 and not is_table_or_num):
+    whole_formula = (target is not None and target.get("location_type") == "xml_formula"
+                     and eid == target.get("anchor") and norm_q == store.norm_texts[target["_idx"]])
+    if not norm_q or (len(norm_q) < 12 and not is_table_or_num and not whole_formula):
         return {
             "match": "too_short",
             "paper_id": pid,
@@ -423,7 +430,6 @@ def check_numbers(text: str, evidence_texts: Iterable[str]) -> List[str]:
         return []
     ev_joined = " \n ".join(t for t in evidence_texts if t)
     ev_nums = set(_extract_numeric_tokens(ev_joined))
-    ev_norm = normalize_text(ev_joined)
     cleaned = _IGNORED_NUM_CTX_RE.sub(" ", text)
 
     # Track spans covered by magnitude expressions (e.g. "100万" -> 1000000) so bare "100" isn't checked separately.
@@ -435,7 +441,7 @@ def check_numbers(text: str, evidence_texts: Iterable[str]) -> List[str]:
         try:
             val = float(m.group(1).replace(",", "")) * _mag_factor(m.group(2))
             canon = f"{val:g}"
-            if canon not in ev_nums and m.group(1).replace(",", "") not in ev_norm:
+            if canon not in ev_nums:
                 if raw not in missing:
                     missing.append(raw)
         except ValueError:
@@ -450,7 +456,7 @@ def check_numbers(text: str, evidence_texts: Iterable[str]) -> List[str]:
             norm_num = f"{float(canon):g}"
         except ValueError:
             continue
-        if norm_num not in ev_nums and canon.lstrip("+") not in ev_norm:
+        if norm_num not in ev_nums:
             if raw not in missing:
                 missing.append(raw)
     return missing
@@ -517,7 +523,7 @@ def has_negation(text: str) -> bool:
 
 
 def has_hedge(text: str) -> bool:
-    return bool(text and (_HEDGE_EN_RE.search(text) or _HEDGE_ZH_RE.search(text)))
+    return bool(text and (_HEDGE_EN_RE.search(_PHYSICAL_POTENTIAL.sub(" ", text)) or _HEDGE_ZH_RE.search(text)))
 
 
 def check_negation_and_hedge(text: str, quote: str) -> List[str]:
@@ -530,6 +536,170 @@ def check_negation_and_hedge(text: str, quote: str) -> List[str]:
     if has_hedge(quote) and not has_hedge(text):
         flags.append("hedge_dropped")
     return flags
+
+
+_CLAUSE_BOUNDARY = re.compile(
+    r"[;；。！？]|(?<=[.!?])\s+|(?:,?\s+)(?:whereas|but|while)\s+|[，,](?:而|但(?:是)?)|"
+    r",\s*(?=(?:suggesting|possibly indicating|which (?:may|might|could))\b)|"
+    r",?\s+and\s+(?=(?:the\s+)?(?:filter|model|lens|mirror|sensor|group|sample|device)\s+[a-z0-9-]+\s+"
+    r"(?:did|does|may|might|increas|decreas|reduc|caus|improv|used))")
+_PRIOR_REPORT = re.compile(
+    r"\b(?:(?:earlier|previous|prior)\s+(?:work|authors?|stud(?:y|ies)|reports?|research|experiments?)\s+"
+    r"(?:had\s+|have\s+|has\s+)?(?:found|report\w*|suggest\w*|show\w*|demonstrat\w*|observ\w*)|"
+    r"(?:as\s+)?(?:previously\s+reported|reported\s+by)\b|et\s+al\.\s*(?:\[\d+\]|\(\d{4}\))?\s*"
+    r"(?:found|report\w*|suggest\w*|show\w*|demonstrat\w*|observ\w*)|according\s+to\s+\w+\s+et\s+al\.)|"
+    r"(?:前人研究|先前研究|既往研究|已有文献)(?:表明|发现|报道|报告)", re.I)
+_CLAIM_CUE = {
+    "increases": r"increas(?:e[sd]?|ing)|rais(?:e[sd]?|ing)|enhanc(?:e[sd]?|ing)|improv(?:e[sd]?|ing)",
+    "decreases": r"decreas(?:e[sd]?|ing)|reduc(?:e[sd]?|ing)|lower(?:s|ed|ing)?",
+    "causes": r"caus(?:e[sd]?|ing)|induc(?:e[sd]?|ing)|trigger(?:s|ed|ing)?",
+    "inhibits": r"inhibit(?:s|ed|ing)?|suppress(?:es|ed|ing)?",
+    "prevents": r"prevent(?:s|ed|ing)?",
+    "outperforms": r"outperform(?:s|ed|ing)?",
+}
+_CORRELATION = re.compile(r"\b(?:associat(?:ed|ion)|correlat(?:ed|es|ion))\s+(?:with|between)\b|与.{1,50}(?:呈正相关|呈负相关|存在关联)", re.I)
+_NOT_REPORTED = re.compile(
+    r"\b(?:not|never)\s+(?:measured|tested|evaluated|reported|examined|assessed)\b|"
+    r"\b(?:did|do)\s+not\s+(?:measure|test|evaluate|report|examine|assess)\b|"
+    r"(?:未|没有)(?:测量|报告|报道|测试|评估)")
+_NEGATED_RESULT = re.compile(
+    r"\b(?:not(?!\s+(?:only|more|less|greater|fewer)\b)|never|cannot|neither|fails?\s+to|failed\s+to|"
+    r"no\s+(?:(?:statistically\s+)?significant\s+)?(?:effect|evidence|difference|increase|decrease|association|correlation))\b|"
+    r"\b(?:did|does|do|was|were|is|are|can|could|would)n['’]t\b|"
+    r"(?:未见|并未|没有|并非|未能|无显著|不(?:会|能|影响|导致|提高|降低))")
+_COREFERENCE = re.compile(r"\b(?:it|they|these|those|this|our method|the (?:other|proposed) (?:methods?|models?|systems?))\b|该(?:方法|模型|仪器|滤镜|材料)")
+
+
+def _label_span(label, aliases, text):
+    """Return a whole term match, including source-scoped aliases and simple inflections."""
+    for term in sorted((normalize_text(s) for s in [label, *aliases] if isinstance(s, str) and s.strip()),
+                       key=len, reverse=True):
+        pattern = re.escape(term).replace(r"\ ", r"[\s-]+").replace(r"\-", r"[\s-]+").replace("_", r"[\s_-]*")
+        if term[-1:].isascii() and term[-1:].isalpha() and len(term) > 3:
+            pattern = pattern + ("?" if term.endswith("s") and not term.endswith("ss") else "s?")
+        if term[:1].isascii() and term[:1].isalnum():
+            pattern = r"(?<![a-z0-9])" + pattern
+        if term[-1:].isascii() and term[-1:].isalnum():
+            pattern += r"(?![a-z0-9])"
+        # Parentheses around an inline abbreviation are layout, not token content.
+        match = re.search(pattern, text.replace("(", " ").replace(")", " "))
+        if match:
+            return match.span()
+    return None
+
+
+def _source_clauses(quote, source_text):
+    q = normalize_text(quote)
+    source = normalize_text(source_text or quote)
+    # Protect scientific abbreviations before splitting at sentence boundaries.
+    marked = re.sub(r"\b(et al|fig|eq|e\.g|i\.e)\.", lambda m: m.group(1) + "․", source)
+    # In a correlative pair the second verb can inherit the original subject.
+    # Keep an explicit new subject ("but Filter B ...") as a distinct clause.
+    marked = re.sub(
+        r"(\bnot only\b[^;.!?。；]*?\s)but(?=\s+(?:also\s+)?(?:is|was|has|had|can|"
+        r"(?:converg|perform|improv|reduc|increas|decreas|achiev|yield|exceed|provid|support|measur|"
+        r"evaluat|outperform|train|show|maintain|preserv|produc|detect)\w*)\b)",
+        r"\1b◆t", marked)
+    clauses = [s.strip().replace("․", ".").replace("b◆t", "but") for s in _CLAUSE_BOUNDARY.split(marked) if s.strip()]
+    found = [s for s in clauses if q.rstrip(".") in s or s.rstrip(".") in q]
+    return found or [q]
+
+
+def relation_evidence_issues(subject, relation, obj, quote, *, polarity, strength,
+                             subject_aliases=(), object_aliases=(), source_text=None, conditions=()):
+    """Return specific contradictions between a graph edge and its cited scientific clause.
+
+    Custom predicates can still be grounded without a trigger dictionary. Only explicit, simple
+    active/passive patterns are used to reject reversed or incompatible directional predicates.
+    """
+    if not quote:
+        return []
+    def issue(code, message, severity="error"):
+        return {"code": code, "message": message, "severity": severity}
+
+    clauses = _source_clauses(quote, source_text)
+    tabular = "|" in quote or (strength == "direct_tabular_evidence" and "|" in (source_text or ""))
+    if tabular:
+        # The row and its header can supply complementary evidence. A value or
+        # qualifier in another data row cannot justify the proposed observation.
+        table_lines = (source_text or quote).splitlines()
+        header = next((table_lines[i - 1] for i, ln in enumerate(table_lines) if i > 0
+                       and re.fullmatch(r"[\s:|\-]+", ln) and "|" in ln), "")
+        clauses = [normalize_text(header + " " + quote)]
+    spans = [(s, _label_span(subject, subject_aliases, s), _label_span(obj, object_aliases, s))
+             for s in clauses]
+    matched = [(s, a, b) for s, a, b in spans if a and b]
+    if not matched:
+        context = normalize_text(source_text or quote)
+        if any(_COREFERENCE.search(s) and (a or b) for s, a, b in spans):
+            # A sentence with an explicit antecedent can continue in the next clause.
+            matched = [(s, a, b) for s, a, b in spans if (a or b) and _COREFERENCE.search(s)
+                       and _label_span(subject, subject_aliases, context) and _label_span(obj, object_aliases, context)]
+    if not matched:
+        if any(a for _, a, _ in spans) and any(b for _, _, b in spans):
+            return [issue("relation_crosses_clauses", "Endpoints occur in different clauses without a shared assertion.",
+                          "warning" if tabular or _COREFERENCE.search(quote.lower()) else "error")]
+        missing = [name for name, i in ((subject, 1), (obj, 2)) if not any(x[i] for x in spans)]
+        # A conflicting explicit sample identifier is decisive. More general labels
+        # may paraphrase a result, a table heading, an author line, or another language.
+        wrong_sample = False
+        for term in missing:
+            identity = re.fullmatch(r"([\w-]+)\s+([a-z]|[a-z]?\d+)", normalize_text(term))
+            if identity and re.search(r"\b" + re.escape(identity[1]) + r"\s+(?:[a-z]|[a-z]?\d+)\b",
+                                      normalize_text(quote)):
+                wrong_sample = True
+        return [issue("relation_endpoint_unsupported",
+                      "Cited clause needs a source name, supported alias, or resolved antecedent for: " + ", ".join(missing),
+                      "error" if wrong_sample and not tabular else "warning")]
+
+    alternatives = []
+    for clause, a, b in matched:
+        findings = []
+        # Use original case for units (mW and MW differ). Unit observations in an
+        # unrelated clause cannot justify the operating condition on this edge.
+        raw_clauses = _CLAUSE_BOUNDARY.split(source_text or quote)
+        raw_clause = next((part for part in raw_clauses if normalize_text(part).strip() == clause), None)
+        if raw_clause is None:
+            raw_clause = quote
+        claim_units = _extract_num_units(" ".join(conditions))
+        source_units = _extract_num_units(raw_clause)
+        for number, family, unit in claim_units:
+            family_values = {(n, u) for n, f, u in source_units if f == family}
+            if (number, unit) in family_values:
+                continue
+            if any(u == unit for _, u in family_values) and all(u == unit for _, u in family_values):
+                findings.append(issue("unsupported_condition", f"Condition {number} {unit} disagrees with the value(s) in the cited clause."))
+            elif any(n == number for n, _ in family_values):
+                findings.append(issue("unit_mismatch", f"Condition {number} {unit} differs from the unit used in the cited clause."))
+        if _NOT_REPORTED.search(clause) and relation in _CLAIM_CUE:
+            findings.append(issue("outcome_unreported", "An unmeasured or unreported outcome cannot establish the proposed effect."))
+        if _PRIOR_REPORT.search(clause) and strength in {"direct_author_evidence", "direct_tabular_evidence", "negative_evidence"}:
+            findings.append(issue("attribution_dropped", "The cited sentence attributes the finding to earlier work."))
+        if has_hedge(clause) and strength in {"direct_author_evidence", "direct_tabular_evidence"}:
+            findings.append(issue("hedge_dropped", "The source qualifies the relation as possible."))
+        if _NEGATED_RESULT.search(clause) and polarity != "negative" and relation in _CLAIM_CUE:
+            findings.append(issue("negation_dropped", "The cited clause negates the proposed effect."))
+        if relation == "causes" and _CORRELATION.search(clause) and not re.search(_CLAIM_CUE["causes"], clause):
+            findings.append(issue("association_promoted_to_cause", "The source reports association or correlation only."))
+        if a and b and relation in _CLAIM_CUE and not tabular:
+            ordered = sorted((a, b))
+            bridge = clause[ordered[0][1]:ordered[1][0]].strip()
+            for direction in (relation, {"increases": "decreases", "decreases": "increases"}.get(relation)):
+                if not direction:
+                    continue
+                verb = _CLAIM_CUE[direction]
+                active = re.fullmatch(r"(?:(?:does|did|may|might|could|can|not|significantly|slightly)\s+)*(?:" + verb + r")(?:\s+the)?", bridge)
+                passive = re.fullmatch(r"(?:(?:was|were|is|are|may|might|could|be|not|significantly)\s+)+(?:" + verb + r")\s+by(?:\s+the)?", bridge)
+                if active or passive:
+                    if direction != relation or (a[0] > b[0]) == bool(active):
+                        findings.append(issue("relation_direction_mismatch", "The explicit predicate or its subject/object order differs from the quoted clause."))
+                    elif polarity == "negative" and not has_negation(clause):
+                        findings.append(issue("negation_added", "The cited clause explicitly asserts this relation without negation."))
+                    break
+        if not findings:
+            return []
+        alternatives.append(findings)
+    return min(alternatives, key=len)
 
 
 def format_anchor(paper_id: str, anchor: str, multi_paper: bool) -> str:

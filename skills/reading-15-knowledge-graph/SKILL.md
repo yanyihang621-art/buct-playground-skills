@@ -5,7 +5,7 @@ description: Build verified, queryable multi-paper scientific literature knowled
 
 # Literature Knowledge Graph Construction (`reading-15-knowledge-graph`)
 
-Goal: Build an evidence-grounded, queryable multi-paper knowledge graph and deliver `result.json` cleanly in **<= 18 tool calls**. Scripts handle layout-aware PDF/JATS ingestion, verbatim quote verification, per-paper acronym isolation, `instance_of` splitting, conflict detection, replayable graph queries, and GraphML/PNG export so your model budget stays focused on scientific reading and reasoning.
+Deliver a graph that answers the case questions. For each question identify the relevant paper, the authors' actual observation, its conditions, and the paragraph or table row supporting it. Use the scripts for evidence verification, graph compilation, query replay and export.
 
 ## Five-Step Workflow
 
@@ -36,13 +36,14 @@ Goal: Build an evidence-grounded, queryable multi-paper knowledge graph and deli
      - `relations`: `subject`, `subject_type`, `relation`, `object`, `object_type`, `polarity` (`affirmative|negative`), `conditions`, `evidence_strength`, `source_id`, `paragraph_id`, `quote`.
      - `merge_decisions` & `do_not_merge_notes`: explain why shared concepts align OR why homonym acronyms (`AP`) and paper-specific experimental instances remain distinct.
      - `queries`: supply >= 3 substantive queries using natural `question` prompts covering the corpus (e.g., `relation_evidence_probe` for specific claims, `cross_paper_comparison` or `path_search`, and `conflict_and_boundary_audit`).
-   - If `output_contract` asks for case-specific Q&A fields or custom keys, write them in `/app/work/r15/answer.json` matching `answer_template.json`.
+   - For each case question, write a short answer with the paper's own paragraph IDs, conditions, values and units. Put requested synthesis fields in `/app/work/r15/answer.json` under `fields`. If the material leaves a question open, name the missing measurement and cite the passage that establishes that limit. Finalize supplies the run's IDs, graph and executed queries itself. If a case specifies a custom nested shape for a familiar field, provide the requested representation in `fields`.
+   - For an effect in a stated direction, set `direction: "forward"`, a specific `relation`, and `source_id` on the relation probe. Inspect `answer_status`, polarity and evidence strength. A path in `path_mode: "observed"` uses direct, affirmative steps in one paper. Use `path_mode: "evidence_map"` to explore connections across papers. Report the source of each step and the limit of the inference.
 
-4. **Compile, replay queries, export artifacts & resolve `must_fix` (max 2 fix passes)**
+4. **Compile, replay the case queries and correct the flagged records**
    ```bash
    python3 "$S/scripts/finalize.py" --case /input/case.json --work /app/work/r15 --out /app/output
    ```
-   - Resolve any `must_fix` (`unverified_quote`, `contract_*`, `doi_leak`, `fake_pdf_page`, `insufficient_queries`, `invalid_graphml`, `base_node_ids_dropped`) and review `warnings`.
+   - Read `validation_report.json` in the work directory. If a relation fails, read the source sentence and its context. Correct the endpoints, units, polarity or evidence strength, or remove the unsupported relation and record the reason. For `missing_case_answer`, fill the named field. Rerun the same command, then compare the answer with the actual query returns for every paper.
 
 5. **Inspect deliverables & protect budget**
    - Verify `/app/output/result.json`, `kg.json`, `executed_queries.json`, `kg.graphml`, `kg_report.md`, and `graph_preview.png`.
@@ -52,7 +53,7 @@ Goal: Build an evidence-grounded, queryable multi-paper knowledge graph and deli
 
 | Case Scenario | Critical Action |
 |---|---|
-| Revised JATS / JSON manifest | Verify distinct per-paper DOIs & `jats_paragraph_id`; keep `pdf_page: null` and inspect `--xml-formulas`. |
+| Revised JATS / JSON manifest | Check each DOI and paragraph ID. For a source XML table, caption or formula, copy the XML anchor printed by `find.py --xml-formulas` and quote the actual row or text. Read the headers for units. A figure caption supports its stated observation only. Keep `pdf_page: null`. |
 | Multi-PDF academic papers | Check `--tables` + `--render-page`; record exact `pdf_block`/`pdf_table` anchors and page numbers. |
 | Incremental `--base-kg` update | Pass `--base-kg` to both `prepare.py` and `finalize.py`; check `incremental_changelog.all_base_node_ids_preserved`. |
 | Closed `output_contract` | Populate all required custom fields cleanly in `answer.json`; zero extra root keys leak into `result.json`. |
