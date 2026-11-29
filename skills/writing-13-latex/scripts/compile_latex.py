@@ -103,8 +103,8 @@ def _audit_pdf(path, previews, diagnostics=()):
     return audit
 
 
-def _evidence_files(fls, work):
-    """Fingerprint the class, packages and fonts actually opened, including local templates."""
+def _evidence_files(fls, work, supplied_bbl=None):
+    """Fingerprint the templates, fonts and supplied typeset bibliography the engine opened."""
     deps = []
     seen = set()
     if not fls.is_file():
@@ -113,7 +113,7 @@ def _evidence_files(fls, work):
         if not line.startswith("INPUT "):
             continue
         asset = (work / line[6:].strip('"')).resolve()
-        if asset in seen or asset.suffix.lower() not in (".cls", ".sty", ".bst", ".bbx", ".cbx", ".pfb", ".ttf", ".otf", ".ttc"):
+        if asset in seen or (asset != supplied_bbl and asset.suffix.lower() not in (".cls", ".sty", ".bst", ".bbx", ".cbx", ".pfb", ".ttf", ".otf", ".ttc")):
             continue
         seen.add(asset)
         if asset.is_file():
@@ -293,7 +293,16 @@ def compile_latex_project(project_dir: Path, main_tex: str, *, engine: str = "pd
             manifest["status"] = "partial" if incomplete else "completed"
         elif not diag["error_count"]:
             issue("missing_pdf", "The engine did not produce a PDF.")
-        manifest["dependencies"] = _evidence_files(work / (stem + ".fls"), work)
+        supplied = project.get("supplied_bbl") if not bib_tool else None
+        bbl_path = (tree / supplied).resolve() if supplied else None
+        manifest["dependencies"] = _evidence_files(work / (stem + ".fls"), work, bbl_path)
+        if supplied:
+            digest = sha256_file(root / supplied)
+            read = {"name": bbl_path.name, "sha256": digest} in manifest["dependencies"]
+            manifest["supplied_bbl"] = {"path": supplied, "sha256": digest, "read_by_engine": read}
+            if not read and manifest["status"] == "completed":
+                issue("unverified_bbl", f"The TeX recorder did not confirm reading the supplied bibliography {supplied!r}.")
+                manifest["status"] = "partial"
 
     # Use quoted arguments and change directory relative to the delivered script.
     commands = [shlex.join(p["argv"]) for p in passes]

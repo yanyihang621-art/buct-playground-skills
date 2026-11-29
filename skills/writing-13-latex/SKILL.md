@@ -25,9 +25,10 @@ description: "Author or revise editable LaTeX manuscripts from scientific materi
 3. **在 `/app/work/w13/project/` 完成写作/迁移/修复与规范核对**
    - **模板与占位符**：保留 `.cls`/`.sty`、作者宏与结构；替换全部 `Your Paper Title`/`Firstname Lastname`/`[INSERT ... HERE]`，匿名评审则保留匿名；严守原实验有效数字、单位与条件。
    - **排版与包序严格规范**：
-     - **`longtable` 防溢出列宽公式**：禁止仅写裸 `p{0.25\linewidth}` 累加导致列间距溢出；务必减去 `(N-1)*2\tabcolsep`，即 `p{(\linewidth - N\tabcolsep)*\real{prop}}`（3 列减 `4\tabcolsep`、4 列减 `6\tabcolsep`、5 列减 `8\tabcolsep`），或改用 `tabularx{\linewidth}` / `table*` / `landscape`。
+     - **跨页表宽**。以表格所在位置的 `\linewidth` 为准，先扣除留白，再分给各列。普通三列共有六份 `\tabcolsep`，单侧写 `@{}` 时为五份，两侧都写时为四份。例如普通三列等宽可各用 `p{\dimexpr(\linewidth-6\tabcolsep)/3\relax}`。竖线、自定义列和插入文字另占宽度。保留有意义的间隔与表头，复编后核对末列、单位及分页续表。
      - **`apa7` `man` 排版对齐与宏包顺序**：`\documentclass[man,...]{apa7}` 默认左对齐 ragged-right，需按需求通过 `ragged2e` `\justifying` 恢复两端对齐；`xurl` 必须加载在 `hyperref` 之后；`biblatex` 下用 `\citet`/`\citep` 时必须开启 `natbib=true`。
      - **中文 XeLaTeX**：必须配合 `xeCJK` 并在 `\setCJKmainfont` 中选用 `find.py --fonts` 实测已安装字体；替代商业字体须在 `uncertainties` 如实说明。
+   - **期刊随稿文献表**。若传统 BibTeX 稿件只有与主文件同名的成品 `.bbl`，保留它，核对最终 PDF 的引文和对应条目，并说明重建文献表仍缺原始数据库。有可用的 `.bib` 时用原库重建，校对新增或修改的引文。
    - **快速迭代编译**（不污染源码目录）：`python3 "$S/scripts/compile_check.py" --work /app/work/w13 --apply-lint`。
 
 4. **编写证据报告并执行最终核验与契约打包**（最多修复 2 轮）

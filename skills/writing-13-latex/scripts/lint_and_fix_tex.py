@@ -358,6 +358,15 @@ def reference_checks(root, entry, sources, issues):
     labels = {}
     bib = {}
     checks = []
+    supplied_bbl = None
+    if any((base / (entry.stem + ".bbl")).is_file() for base in {root, entry.parent}):
+        from inspect_project import inspect_latex_project
+        supplied_bbl = inspect_latex_project(root, entry, probe_tools=False).get("supplied_bbl")
+    if supplied_bbl:
+        code, _ = mask_source((root / supplied_bbl).read_text(encoding="utf-8-sig", errors="replace"))
+        for match in BIBITEM.finditer(code):
+            line = code.count("\n", 0, match.start()) + 1
+            bib.setdefault(match[1].strip(), []).append(f"{supplied_bbl}:{line}")
     for source in sources.values():
         for expr, index in ((LABEL, labels), (BIBITEM, bib)):
             for match in expr.finditer(source.code):
@@ -367,7 +376,11 @@ def reference_checks(root, entry, sources, issues):
             for name in match.group(1).split(","):
                 bibfile = project_path(name.strip(), source.path, entry, root, ".bib")
                 if not bibfile:
-                    issues.append(source.issue(match.start(), "unresolved_bibliography", f"Verify bibliography file {name.strip()!r} against supplied assets and actual backend search paths."))
+                    if supplied_bbl:
+                        issues.append(source.issue(match.start(), "formatted_bibliography_only",
+                            f"Typesetting from {supplied_bbl}; the source database {name.strip()!r} is unavailable for regeneration."))
+                    else:
+                        issues.append(source.issue(match.start(), "unresolved_bibliography", f"Verify bibliography file {name.strip()!r} against supplied assets and actual backend search paths."))
                     continue
                 try:
                     entries = bibfile.read_text(encoding="utf-8-sig")
@@ -481,6 +494,34 @@ def finish(sources, issues, apply):
                 static_issues=issues, patch_diff="\n".join(patches))
 
 
+def longtable_width_advice(preamble):
+    """Account for ordinary column padding only when the preamble determines it."""
+    widths = list(re.finditer(r"[pmb]\s*\{\s*(\d+(?:\.\d*)?|\.\d+)\s*\\(linewidth|textwidth)\s*\}", preamble))
+    if len(widths) < 2:
+        return None
+    total = sum(float(width[1]) for width in widths)
+    if total < 0.96 - 1e-9:
+        return None
+    if len({width[2] for width in widths}) != 1:
+        return r"The columns mix \textwidth and \linewidth. Measure the table at its placement against the local \linewidth."
+    gaps = [preamble[:widths[0].start()]]
+    gaps.extend(preamble[a.end():b.start()] for a, b in zip(widths, widths[1:]))
+    gaps.append(preamble[widths[-1].end():])
+    gaps = [re.sub(r"\s+", "", gap) for gap in gaps]
+    if any(gap not in ("", "@{}") for gap in gaps):
+        return "Measure the finished table against the local line width; rules, inserted material or custom columns change its width."
+    # Each outside edge has one padding space; an ordinary interior gap has two.
+    padding = int(not gaps[0]) + int(not gaps[-1]) + 2 * gaps[1:-1].count("")
+    if padding == 0 and total <= 1 + 1e-9 and widths[0][2] == "linewidth":
+        return None
+    if total < 1 - 1e-9:
+        return (f"Fixed column bodies total {total:g} times \\{widths[0][2]}. "
+                f"Check whether the local \\linewidth leaves room for {padding}\\tabcolsep of padding.")
+    return (f"Fixed column bodies total {total:g} times \\{widths[0][2]}. "
+            f"For this preamble reserve {padding}\\tabcolsep from the local \\linewidth "
+            "before distributing the remaining width. Check the rendered last column.")
+
+
 def advisory_lint_checks(main, sources, issues):
     """Non-blocking layout/citation advisories absorbed from LaTeX template & package best practices."""
     whole = "\n".join(s.code for s in sources.values())
@@ -522,15 +563,9 @@ def advisory_lint_checks(main, sources, issues):
             spec = braced(source.code, lt.end())
             if not spec:
                 continue
-            spec_str = spec[0]
-            if r"\tabcolsep" not in spec_str:
-                fracs = [float(x) for x in re.findall(r"p\{\s*(0?\.\d+)\s*\\(?:linewidth|textwidth)\s*\}", spec_str)]
-                if len(fracs) >= 2 and sum(fracs) >= 0.96:
-                    issues.append(source.issue(
-                        lt.start(), "longtable_tabcolsep_overflow",
-                        f"longtable p{{...\\linewidth}} widths sum to {sum(fracs):.2f} without subtracting (N-1)*2\\tabcolsep.",
-                        severity="advisory",
-                    ))
+            advice = longtable_width_advice(spec[0])
+            if advice:
+                issues.append(source.issue(lt.start(), "longtable_tabcolsep_overflow", advice, severity="advisory"))
 
 
 def audit(root, main, apply, follow):

@@ -8,14 +8,15 @@ import json
 import re
 from pathlib import Path
 
-from tex_utils import probe_fonts, probe_tex_assets, probe_tool_version, write_json_atomic
+from tex_utils import probe_fonts, probe_tex_assets, probe_tool_version, run_cmd, write_json_atomic
 
 DOC_CLASS_RE = re.compile(r"\\documentclass\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}")
 PKG_RE = re.compile(r"\\(?:usepackage|RequirePackage)\s*(?:\[([^\]]*)\]\s*)?\{([^}]+)\}")
 ENGINE_RE = re.compile(r"^\s*%\s*!\s*TeX\s+(?:TS-)?program\s*=\s*(pdflatex|xelatex|lualatex)\b", re.I | re.M)
 INCLUDE_RE = re.compile(r"\\(input|include|subfile)\b\s*(?:\{([^}]+)\}|([^\s{}%]+))|\\(subimport|import)\s*\{([^}]*)\}\s*\{([^}]+)\}")
 GRAPHICS_RE = re.compile(r"\\includegraphics\*?\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}")
-BIB_RE = re.compile(r"\\(?:bibliography|addbibresource)\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}")
+BIB_RE = re.compile(r"\\(bibliography|addbibresource)\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}")
+BIBITEM_RE = re.compile(r"\\bibitem\s*(?:\[[^\]]*\]\s*)?\{([^{}\s]+)\}")
 MACRO_DEF_RE = re.compile(r"\\(?:newcommand|renewcommand|DeclareRobustCommand|NewDocumentCommand)\*?\s*\{\\([A-Za-z@]+)\}")
 REQ_META_RE = re.compile(r"\\(title|author|affil|affiliation|institute|keywords|abstract|email|corref|IEEEauthorblockN|acmConference)\b")
 
@@ -24,6 +25,20 @@ def _text(path: Path):
     raw = path.read_text(encoding="utf-8-sig", errors="replace")
     cleaned = re.sub(r"(?<!\\)((?:\\\\)*)%[^\n]*", r"\1", raw)
     return raw, cleaned
+
+
+def _databases_unavailable(work: Path, missing: list[dict]) -> bool:
+    """Check BibTeX's own search path, including BIBINPUTS, before accepting a typeset copy."""
+    refs = {p["ref"] for p in missing if p["type"] == "bib_file"}
+    if not refs or len(refs) > 64 or any("\0" in ref or "\n" in ref or "\r" in ref for ref in refs):
+        return False
+    names = sorted(ref if ref.lower().endswith(".bib") else ref + ".bib" for ref in refs)
+    try:
+        probe = run_cmd(["kpsewhich", "--format=bib", "--", *names], work, timeout_s=5)
+    except OSError:
+        return False
+    return (0 < probe["returncode"] <= len(names)
+            and not probe["stdout_tail"].strip() and not probe["stderr_tail"].strip())
 
 
 def _summarize_template(root: Path, local_template_files: list[str], docclass: str | None) -> dict:
@@ -103,11 +118,16 @@ def inspect_latex_project(
     else:
         directories = list(dict.fromkeys((main.parent, root)))
     inspected = [_scan_from(root, main, work) for work in directories]
+    if any(scan["bib_files"] for scan in inspected):
+        # A different working directory can make a real database visible. Never let
+        # a formatted copy win over it, even when other local assets are missing.
+        inspected = [scan for scan in inspected if not scan.get("supplied_bbl")]
     winner = min(
         inspected,
         key=lambda scan: (
             len(scan["missing_assets"]),
             -sum(len(scan[k]) for k in ("tex_files", "bib_files", "graphic_files", "local_template_files")),
+            not bool(scan.get("supplied_bbl")),
         ),
     )
     result.update(winner)
@@ -164,7 +184,8 @@ def _scan_from(root: Path, main: Path, work: Path):
     unicode_needed = False
     lua_needed = False
     biblatex_backend = None
-    bibliography_declared = False
+    bibliography_commands = set()
+    writes_bib = False
 
     def add(key, value):
         if value not in result[key]:
@@ -184,7 +205,7 @@ def _scan_from(root: Path, main: Path, work: Path):
         return None
 
     def walk(path, base, kind):
-        nonlocal unicode_needed, lua_needed, bibliography_declared, biblatex_backend
+        nonlocal unicode_needed, lua_needed, writes_bib, biblatex_backend
         key = (path, base)
         if key in visited or len(visited) >= 512:
             return
@@ -192,6 +213,7 @@ def _scan_from(root: Path, main: Path, work: Path):
         origin = path.relative_to(root).as_posix()
         add(kind, origin)
         _, txt = _text(path)
+        writes_bib |= bool(re.search(r"\\begin\s*\{filecontents\*?\}\s*(?:\[[^\]]*\]\s*)?\{[^}]*\.bib\}", txt, re.I))
 
         def line_at(match):
             return txt.count("\n", 0, match.start()) + 1
@@ -228,8 +250,8 @@ def _scan_from(root: Path, main: Path, work: Path):
             if resolved:
                 walk(resolved, include_base, "tex_files")
         for m in BIB_RE.finditer(txt):
-            bibliography_declared = True
-            for ref in (x.strip() for x in m[1].split(",")):
+            bibliography_commands.add(m[1])
+            for ref in (x.strip() for x in m[2].split(",")):
                 resolved = resolve_ref(ref, [base, work], ["", ".bib"], "bib_file", origin, line_at(m))
                 if resolved:
                     add("bib_files", resolved.relative_to(root).as_posix())
@@ -248,7 +270,17 @@ def _scan_from(root: Path, main: Path, work: Path):
 
     walk(main, work, "tex_files")
     engine = magic[1].lower() if magic else "lualatex" if lua_needed else "xelatex" if unicode_needed else "pdflatex"
-    bib_tool = (biblatex_backend or "bibtex") if bibliography_declared else None
+    bib_tool = (biblatex_backend or "bibtex") if bibliography_commands else None
+    bbl = work / (main.stem + ".bbl")
+    if (bibliography_commands == {"bibliography"} and not biblatex_backend and not writes_bib
+            and not result["bib_files"] and not any(p["type"] == "bib_file" for p in result["dynamic_paths"])
+            and bbl.is_file() and not bbl.is_symlink() and bbl.resolve().is_relative_to(root)):
+        _, text = _text(bbl)
+        body = re.search(r"\\begin\s*\{thebibliography\}(.*?)\\end\s*\{thebibliography\}", text, re.S)
+        if body and BIBITEM_RE.search(body[1]) and _databases_unavailable(work, result["missing_assets"]):
+            # The journal supplied the typeset list only. The database stays listed as missing.
+            bib_tool = None
+            result["supplied_bbl"] = bbl.relative_to(root).as_posix()
     result.update(recommended_engine=engine, bib_tool=bib_tool, build_cwd=work.relative_to(root).as_posix())
     return result
 
