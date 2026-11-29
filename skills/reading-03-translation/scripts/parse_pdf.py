@@ -246,7 +246,7 @@ def run_parse_pipeline(
                 pnum = prof["page"]
                 ptype = prof["page_type"]
                 if ocr_mode == "always" or ptype in ("scanned_no_text", "garbled_font_cid"):
-                    ocr_res = run_ocr_on_page(pdf_path, page_num=pnum, crops_dir=crops_dir, dpi=300)
+                    ocr_res = run_ocr_on_page(pdf_path, page_num=pnum, crops_dir=crops_dir or out_path / "ocr_pages", dpi=300)
                     ocr_results[pnum] = ocr_res
                     if ocr_res.get("ocr_status") in ("unavailable", "failed", "empty"):
                         uncertainties.append(

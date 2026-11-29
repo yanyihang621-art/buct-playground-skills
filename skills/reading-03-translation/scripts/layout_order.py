@@ -23,6 +23,8 @@ except ImportError:
     fitz = None
 
 ARXIV_SIDE_RE = re.compile(r"arxiv:\s*\d{4}\.\d{4,5}", flags=re.IGNORECASE)
+IMPRINT_RE = re.compile(r"^(?:proceedings\s+of\b|©\s*\d{4}|copyright\s+[©(]?\d{4}|"
+                        r"published\s+(?:by|as\s+a\s+conference\s+paper)\b)", re.I)
 FOOTNOTE_START_RE = re.compile(r"^(?:[*†‡§]|(?:\d{1,2}|[a-d])\s+[A-Z\u4e00-\u9fff]|Note\b)", flags=re.UNICODE)
 PAGE_NUM_ONLY_RE = re.compile(r"^[-–—\s]*(?:\d{1,4}|[ivxlc]{1,7}|Page\s+\d+(?:\s+of\s+\d+)?|第\s*\d+\s*页)[-–—\s]*$", re.IGNORECASE)
 SENTENCE_END_RE = re.compile(r"[.!?。！？:：]$")
@@ -411,8 +413,11 @@ def extract_ordered_blocks(
                 is_very_edge = y_mid <= ph * 0.075 or y_mid >= ph * 0.93
                 norm = _normalize_hf_text(txt)
                 is_footnote_like = is_bot and FOOTNOTE_START_RE.match(txt) and edge_counts[norm] < 2
+                imprint = (pnum == 1 and y_mid >= ph * 0.89 and len(txt) <= 260
+                           and b["avg_font_size"] < body_font_size * 0.94 and IMPRINT_RE.match(txt))
                 if (is_top or is_bot) and not is_footnote_like and (
                     PAGE_NUM_ONLY_RE.match(txt)
+                    or imprint
                     or (edge_counts[norm] >= 2 and len(txt) <= 160)
                     or (is_very_edge and b["avg_font_size"] <= body_font_size * 0.92 and len(txt) <= 120)
                 ):

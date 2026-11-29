@@ -54,6 +54,13 @@ FIGURE_CAPTION_RE = re.compile(
 REF_ITEM_RE = re.compile(r"^(?:\[(\d{1,3})\]|(\d{1,3})\.)\s+(.+)$")
 
 
+REF_END_RE = re.compile(
+    r"^(?:appendi(?:x|ces)\b|supplement(?:ary|al)?\s+(?:material|information)\b|"
+    r"acknowledg(?:e)?ments?$|author\s+contributions?$|data\s+availability(?:\s+statement)?$|附录|致谢$)",
+    re.IGNORECASE,
+)
+
+
 def _classify_heading(blk: Dict[str, Any], body_font_size: float) -> Optional[Tuple[int, Optional[str], str]]:
     if blk.get("role") in ("table_ref", "footnote"):
         return None
@@ -68,6 +75,9 @@ def _classify_heading(blk: Dict[str, Any], body_font_size: float) -> Optional[Tu
     is_bold = bool(blk.get("is_bold", False))
     bigger_font = avg_sz >= body_font_size * 1.09
     prominent = bigger_font or (is_bold and len(txt) <= 100 and not txt.endswith("."))
+
+    if REF_END_RE.match(txt) and prominent:
+        return 1, None, txt
 
     for lvl, pat in HEADING_PATTERNS:
         m = pat.match(txt)
@@ -145,13 +155,30 @@ def _extract_metadata(
         if m_abs and abstract is None:
             inline_rest = m_abs.group(1).strip()
             b["role"] = "abstract"
+            label = t[:m_abs.start(1)].rstrip(":： ").strip()
+            b["section_path"] = [label]
             abs_parts = [inline_rest] if inline_rest else []
-            # Look ahead to immediate body block(s) if inline abstract was empty
-            if not inline_rest and idx + 1 < len(blocks):
-                nxt = blocks[idx + 1]
-                if nxt["page"] <= 2 and not KEYWORDS_RE.match(nxt["text"]) and not _classify_heading(nxt, body_font_size):
-                    abs_parts.append(nxt["text"].strip())
-                    nxt["role"] = "abstract"
+            following = []
+            bounded = False
+            for nxt in blocks[idx + 1:]:
+                if nxt["page"] > 2:
+                    break
+                txt = nxt["text"].strip()
+                if (
+                    KEYWORDS_RE.match(txt)
+                    or _classify_heading(nxt, body_font_size)
+                    or FIGURE_CAPTION_RE.match(txt)
+                    or nxt.get("role") in {"table_ref", "footnote"}
+                ):
+                    bounded = True
+                    break
+                following.append(nxt)
+            if not bounded:
+                following = [] if inline_rest else following[:1]
+            for nxt in following:
+                abs_parts.append(nxt["text"].strip())
+                nxt["role"] = "abstract"
+                nxt["section_path"] = [label]
             abstract = " ".join(abs_parts).strip() or None
             continue
 
@@ -278,14 +305,14 @@ def _extract_references(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]
             else:
                 continue
 
-        # Stop if a new top-level Appendix heading starts
-        if re.match(r"^Appendix\s+[A-Z]\b", txt, re.IGNORECASE) and len(txt) <= 80:
-            in_refs = False
+        # An appendix after the bibliography can span many pages. Stop at its
+        # heading so those experiments stay in the translation queue.
+        if REF_END_RE.match(txt) and (blk.get("role") == "heading" or blk.get("is_bold")
+                                      or (len(txt) <= 120 and not txt.endswith((".", "。"))
+                                          and not re.search(r"\b(?:18|19|20)\d{2}[a-z]?\b", txt))):
+            break
+        if blk.get("role") in {"table_ref", "footnote", "figure_caption"}:
             continue
-
-        if blk.get("role") in ("table_ref", "header", "footer", "figure_caption"):
-            continue
-
         blk["role"] = "reference"
         # Split multi-entry blocks if multiple [n] markers appear on separate lines
         lines = blk.get("lines", [])

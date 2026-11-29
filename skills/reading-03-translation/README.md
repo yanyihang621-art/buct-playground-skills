@@ -1,49 +1,36 @@
-# reading-03-translation (`阅读03｜文献翻译`)
+# 阅读 03 · 文献翻译
 
-面向学术论文英译中场景的可核验双语翻译 Skill，覆盖 **术语锁定、整篇按阅读顺序分段、公式/引文/单位占位保护、双语对照与纯译文多视图输出、确定性质量门控**。
+将论文或指定范围译成可编辑的逐段双语稿。支持 PDF、Markdown、TXT、DOCX 和含原文的 JSON。PDF 保留页码与版面定位，结构化文本保留段落或字段定位。三个运行步骤和 Harbor 路径见 [SKILL.md](SKILL.md)。
 
-## 目录结构
+## 在本地运行
 
-```text
-skills/reading-03-translation/
-├── SKILL.md                     # Agent 执行协议与 Harbor 运行说明
-├── README.md                    # 人类可读说明与自测入口
-├── GITHUB_URL.txt               # 公开仓库地址声明
-├── schemas/
-│   ├── terminology_seed.yaml    # 学科双语种子术语表、标题映射与否定词对齐规则
-│   ├── glossary_schema.json     # 锁定术语表 Schema
-│   └── translation_schema.json  # 双语翻译结构化输出 Schema
-├── examples/
-│   ├── example_case.json        # 示例输入 case.json
-│   └── example_result.json      # 合成示例输出（带 _example_notice 声明）
-└── scripts/
-    ├── ingest_source.py         # PDF / Markdown / TXT 统一解析入库
-    ├── extract_terms.py         # 术语与缩写抽取 + custom_glossary 锁定
-    ├── segment_and_protect.py   # 阅读顺序分段与公式/引文/图表号/数值单位保护
-    ├── apply_translation.py     # 术语锁定译文组装与 JSON / MD / HTML 渲染
-    ├── verify_translation.py    # 6 项确定性质量门控核验
-    ├── build_translation_result.py # Harbor 端到端编排与 result.json 生成
-    └── self_test.py             # 4 套合成夹具 + 4 项负向故障注入 + 基线对比
+需要 Python 3.10+。处理 PDF 依赖 PyMuPDF、pdfplumber 与 pypdf，词库使用 PyYAML，扫描件可使用 Pillow、pytesseract 及系统 Tesseract（安装相应源语言识别数据）。本地验证使用 PyMuPDF 1.27.2.3、pdfplumber 0.11.10、pypdf 6.13.2、Pillow 12.2.0、PyYAML 6.0.3。可用 `python -m pip install pymupdf pdfplumber pypdf pillow pyyaml pytesseract` 安装 Python 依赖，Harbor 使用镜像预装环境。本例用一行合成原文演示术语、数字、草稿和合同。
+
+```sh
+python3 -B scripts/prepare.py --input examples --case examples/example_case.json --work /tmp/r03-demo/work --out /tmp/r03-demo/out
+python3 -B scripts/read_batch.py --work /tmp/r03-demo/work --start 0
+python3 -B scripts/finalize.py --input examples --case examples/example_case.json --work /tmp/r03-demo/work --out /tmp/r03-demo/out --translations-json examples/example_draft.json --strict
 ```
 
-## 本地自测
+[示例输入](examples/example_case.json) · [译者草稿](examples/example_draft.json) · [示例输出](examples/example_result.json)
 
-```bash
-PYTHONDONTWRITEBYTECODE=1 python scripts/self_test.py --out-dir ./local_test_outputs/reading-03 --compare-baseline
+## 换一篇论文
+
+将原材料和 `case.json` 放在输入目录，使用 `target_file` 指向论文。可用 `translation_scope` 限定章节、页码或原段号；自然语言任务放入同目录 `task.md`。案例词表使用 `{"custom_glossary":{"upper layer":"上层"}}`，也支持案例声明的外部词表。帮助信息提供各脚本选项。对于多篇材料使用不同文件标识，每个案例使用独立的工作、输出目录。
+
+每个待译段都有稳定 ID。草稿记录 `segment_id`、`target_text`，按需补充逐句译文、译法依据及不确定标记。大窗受预计源文及译文长度约束。跨页段的证据保留多个位置，费用与时间取决于材料和模型。扫描全文、严重损坏的公式，以及技术名词释义存在多种可能的场合需要人工回看。
+
+`result.json` 按案例合同输出字段。通常 `translation/bilingual.md` 供阅读，`glossary.json` 区分指定译名和候选译名，`qa_report.json` 指出可定位的问题；三者位于同一交付子目录。需单语稿、HTML 或完整 JSON 时在案例中声明。完整解析索引及详细核验数据保存在工作目录。原始单命令入口仍可运行：
+
+```sh
+python3 -B scripts/build_translation_result.py --input examples --case examples/example_case.json --work-dir /tmp/r03-legacy/work --result-out /tmp/r03-legacy/out/result.json --translations-json examples/example_draft.json --summary
 ```
 
-PowerShell 示例：
+## 验证与维护
 
-```powershell
-$env:PYTHONDONTWRITEBYTECODE = "1"
-python skills/reading-03-translation/scripts/self_test.py --out-dir ..\local_test_outputs\reading-03 --compare-baseline
+```sh
+python3 -B scripts/self_test.py --out-dir /tmp/r03-selftest --compare-baseline
+python3 -B scripts/semantic_regression.py --out-dir /tmp/r03-semantics
 ```
 
-## 6 项确定性质量门控 (`qa_report.json`)
-
-1. `status_honesty`：加密/损坏文档必须 `refused`；纯扫描件或未提取图片表格必须 `partial`。
-2. `alignment_completeness`：译文与原文 `segment_id` 一一对应且无空段、漏段、重段。
-3. `protected_token_fidelity`：公式、引用编号、图表号、数值与物理单位在译文中数量与内容 100% 保留。
-4. `terminology_consistency`：全文所有锁定术语跨标题/摘要/正文/图注/结论统一译出，无同义词漂移。
-5. `negation_and_scope_preservation`：源文否定词与限定词在译文中保留对应极性与范围标记。
-6. `placeholder_and_leakage_check`：禁止残留未回填占位符、`TODO`/`TBD` 或大段未译英文泄露。
+词表条目维护在 [terminology_seed.yaml](schemas/terminology_seed.yaml)。解读升降分、真实论文的对照范围及可重复的质量测试见 [本地验证](benchmarks/validator_benchmark.md)。示例为合成输入，大会固定案例由平台评测。

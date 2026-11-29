@@ -91,6 +91,7 @@ def extract_glossary(
     doc_data: Dict[str, Any],
     custom_glossary: Optional[Dict[str, str]] = None,
     seed_path: Optional[Path] = None,
+    recommended_terms: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Build a locked bilingual glossary anchored to source blocks."""
     seed = load_seed_glossary(seed_path)
@@ -101,6 +102,10 @@ def extract_glossary(
 
     entries: List[Dict[str, Any]] = []
     seen_lower: set[str] = set()
+    mandatory = {k.strip().casefold() for k in (custom_glossary or {})}
+    supplied = {k: v for k, v in (recommended_terms or {}).items() if k.strip().casefold() not in mandatory}
+    supplied.update(custom_glossary or {})
+    custom_keys = {k.strip().casefold() for k in supplied}
     term_idx = 0
 
     def _count_and_first(variants: List[str]) -> Tuple[int, Optional[Dict[str, Any]]]:
@@ -118,7 +123,7 @@ def extract_glossary(
         return total, first
 
     # 1. User-supplied custom glossary takes highest precedence and is always locked.
-    for src_term, tgt_zh in (custom_glossary or {}).items():
+    for src_term, tgt_zh in supplied.items():
         s_clean = src_term.strip()
         if not s_clean:
             continue
@@ -132,8 +137,9 @@ def extract_glossary(
                 "aliases": [],
                 "target_zh": tgt_zh.strip(),
                 "core_zh": _strip_paren_acronym(tgt_zh.strip()) or tgt_zh.strip(),
-                "domain": "custom",
-                "status": "keep_verbatim" if tgt_zh.strip() == s_clean else "locked",
+                "domain": "custom", "origin": "case" if s_clean.casefold() in mandatory else "translator",
+                "status": (("keep_verbatim" if tgt_zh.strip() == s_clean else "locked")
+                           if s_clean.casefold() in mandatory else "proposed"),
                 "keep_acronym": False,
                 "forbidden_drifts": [],
                 "first_seen": first or {"page": 1, "block_id": "case_override"},
@@ -142,53 +148,81 @@ def extract_glossary(
         )
 
     # 2. Match seed scientific terminology present in source document.
+    # Require >= 2 distinct seed terms from a specialized domain (or general_science multi-word)
+    # to prevent single-word cross-domain false locks (e.g. 'selectivity' on NLP papers).
+    domain_candidates: Dict[str, List[Tuple[Dict[str, Any], List[str], int, Optional[Dict[str, Any]], int]]] = {}
     for item in seed.get("terms", []):
         en = str(item.get("term_en", "")).strip()
         zh = str(item.get("term_zh", "")).strip()
         if not en or not zh or en.lower() in seen_lower:
             continue
-        aliases = [str(a).strip() for a in item.get("aliases", []) if str(a).strip()]
+        aliases = [str(a).strip() for a in item.get("aliases", [])
+                   if str(a).strip() and str(a).strip().casefold() not in custom_keys]
+        full_hits, _ = _count_and_first([en])
+        if not full_hits:
+            aliases = [alias for alias in aliases if not alias.isupper()]
         cnt, first = _count_and_first([en] + aliases)
         if cnt == 0:
             continue
-        term_idx += 1
-        seen_lower.add(en.lower())
-        for a in aliases:
-            seen_lower.add(a.lower())
-        entries.append(
-            {
-                "term_id": f"term_{term_idx:03d}",
-                "source_term": en,
-                "aliases": aliases,
-                "target_zh": zh,
-                "core_zh": _strip_paren_acronym(zh),
-                "domain": str(item.get("domain", "general_science")),
-                "status": "locked",
-                "keep_acronym": bool(item.get("keep_acronym", False)),
-                "forbidden_drifts": [],
-                "first_seen": first,
-                "source_occurrences": cnt,
-            }
-        )
+        dom = str(item.get("domain", "general_science"))
+        domain_candidates.setdefault(dom, []).append((item, aliases, cnt, first, full_hits))
 
-    # 3. Discover parenthetical definitions & recurring uppercase acronyms/chemical symbols to keep verbatim.
+    for dom, items_list in domain_candidates.items():
+        if dom != "general_science" and sum(1 for x in items_list if x[4] > 0) < 2 and len(items_list) < 2:
+            continue
+        for item, aliases, cnt, first, full_hits in items_list:
+            en = str(item.get("term_en", "")).strip()
+            zh = str(item.get("term_zh", "")).strip()
+            if dom != "general_science" and full_hits == 0 and len(en.split()) == 1:
+                continue
+            if en.lower() in seen_lower:
+                continue
+            term_idx += 1
+            seen_lower.add(en.lower())
+            for a in aliases:
+                seen_lower.add(a.lower())
+            entries.append(
+                {
+                    "term_id": f"term_{term_idx:03d}",
+                    "source_term": en,
+                    "aliases": aliases,
+                    "target_zh": zh,
+                    "core_zh": _strip_paren_acronym(zh),
+                    "domain": dom,
+                    "status": "proposed", "origin": "seed",
+                    "keep_acronym": bool(item.get("keep_acronym", False)),
+                    "forbidden_drifts": [],
+                    "first_seen": first,
+                    "source_occurrences": cnt,
+                }
+            )
+
+    # 3. Discover parenthetical definitions & recurring uppercase acronyms to keep verbatim.
+    # Do NOT add expanded full_phrase as a mandatory alias for ACR (keeps candidate_terms clean).
+    candidates: List[Dict[str, Any]] = []
+    seen_cands: set[str] = set()
     for b in searchable_blocks:
         txt = b.get("structured_text") or b.get("text") or ""
         for full_phrase, acr in PAREN_ACRONYM_RE.findall(txt):
+            fp_clean = full_phrase.strip()
+            if fp_clean.lower() not in seen_cands and fp_clean.lower() not in seen_lower:
+                seen_cands.add(fp_clean.lower())
+                candidates.append({"source_term": fp_clean, "acronym": acr, "page": int(b.get("page", 1))})
             if acr.lower() in seen_lower or acr.upper() in STOP_UPPER:
                 continue
-            cnt, first = _count_and_first([acr, full_phrase])
+            cnt, first = _count_and_first([acr])
             term_idx += 1
             seen_lower.add(acr.lower())
             entries.append(
                 {
                     "term_id": f"term_{term_idx:03d}",
                     "source_term": acr,
-                    "aliases": [full_phrase.strip()],
+                    "aliases": [],
+                    "expanded_en": fp_clean,
                     "target_zh": acr,
                     "core_zh": acr,
                     "domain": "discovered_acronym",
-                    "status": "keep_verbatim",
+                    "status": "proposed", "origin": "source_abbreviation",
                     "keep_acronym": True,
                     "forbidden_drifts": [],
                     "first_seen": first or {"page": int(b.get("page", 1)), "block_id": str(b.get("block_id", "p1_b01"))},
@@ -202,6 +236,7 @@ def extract_glossary(
         "target_lang": "zh-CN",
         "entry_count": len(entries),
         "entries": entries,
+        "candidate_terms": candidates[:40],
     }
 
 

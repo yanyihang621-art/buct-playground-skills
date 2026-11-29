@@ -1,0 +1,51 @@
+{
+  "skill_name": "reading-03-translation",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Translate the full BERT paper into Chinese, preserving paragraph and page evidence. To measure a long-paper checkpoint, submit the reviewed Abstract and Introduction as the first installment and leave all remaining prose pending. Walk the default queue to its end and record the actual number of reads.",
+      "expected_output": "A partial bilingual artifact including the reviewed installment, a truthful remaining workload, and an ordered queue with no duplicate or skipped passage IDs.",
+      "files": ["https://aclanthology.org/N19-1423.pdf"],
+      "assertions": [
+        "The default queue covers all translatable passages exactly once and preserves their original order.",
+        "The bilingual artifact contains all 30 reviewed source and target units in the abstract and introduction, including their headings.",
+        "The checkpoint reports incomplete translation; missing later passages are never reported as translated.",
+        "Record the actual cursor reads, published file sizes and crop count separately. A target of five reads, 500000 bytes per published file and 1500000 bytes in total is a local efficiency goal."
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Translate only the Abstract and Section 1 Introduction of the BERT paper into Chinese. Stop before Section 2 Related Work. Use 掩码语言模型 for masked language model and 微调 for fine-tuning. Retain the citations, numerical comparisons and the authors' stated limitations.",
+      "expected_output": "A source-located translation of both requested sections on PDF pages 1 and 2, without the title byline, Section 2 or later sections. Include both headings and the three contribution bullets.",
+      "files": ["https://aclanthology.org/N19-1423.pdf"],
+      "assertions": [
+        "The unmodified prose-only case selects both requested sections and excludes Related Work and all later content.",
+        "All 30 independently prepared source and target units appear in the bilingual artifact. The four benchmark scores, their four corresponding changes, and the directionality comparison survive.",
+        "The reviewed translation passes strict verification with ordinary Chinese citation parentheses.",
+        "Replacing the required translation of masked language model is detected by the terminology check."
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Translate these three passages. The signal not only increased in amplitude but also remained stable. At 573 K, the rate was 10^-3 mol/s. The control did not increase the rate. Only the treatment reduced drift. Express the rate in decimal notation and preserve which condition changed which quantity.",
+      "expected_output": "A source-located Chinese translation that distinguishes not only from an actual negation and treats 0.001 mol/s as equivalent to 10^-3 mol/s.",
+      "files": [],
+      "assertions": [
+        "The accurate Chinese translation passes strict verification without a numerical or polarity blocker.",
+        "Changing 573 K to 373 K is flagged as a numerical contradiction.",
+        "Affirming that the control increased the rate is flagged as a polarity contradiction."
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Translate the Abstract of Adam by Kingma and Ba. For result.json, apply a closed object schema with exactly case_id and method_card. The latter is also closed and requires name fixed to Adam, variant fixed to AdaMax, and a Chinese bound field of at least eight characters describing the regret bound. Retain the complete bilingual text and the quality report as separate artifacts.",
+      "expected_output": "A closed-schema object based on a reviewed translation of all eight sentences and the abstract heading. The method card identifies the infinity-norm variant and characterizes the theoretical bound against the online convex optimization result.",
+      "files": ["https://arxiv.org/pdf/1412.6980"],
+      "assertions": [
+        "An independent JSON Schema validator accepts the exact two-key root object and its nested method card.",
+        "All nine reviewed source and target units are present in the bilingual artifact; the quality report remains available.",
+        "An incorrect closed-schema enum value such as RMSProp triggers strict failure."
+      ]
+    }
+  ]
+}
