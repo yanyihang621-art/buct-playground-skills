@@ -271,8 +271,18 @@ def run_prepare(
             skeleton["uncertainties"].append({"code": "missing_input_file", "message": str(m)})
     write_json_atomic(out_dir / "result.json", skeleton)
 
+    auto_kg_keys = {
+        "sources_manifest", "nodes", "edges", "entities", "relations",
+        "merge_decisions", "do_not_merge_records", "conflicts", "boundary_records",
+        "executed_queries", "queries", "sources", "evidence", "provenance",
+        "artifacts", "graphml", "markdown", "uncertainties", "incremental_changelog",
+    }
+    ans_skeleton = {
+        k: v for k, v in build_skeleton(contract, case_id, status_intent="success").items()
+        if k not in auto_kg_keys
+    }
     answer_template = {
-        "fields": build_skeleton(contract, case_id, status_intent="success"),
+        "fields": ans_skeleton,
         "status": pick_status_value(contract, "unable" if all_unreadable else "success"),
         "status_reason": "",
         "uncertainties": [],

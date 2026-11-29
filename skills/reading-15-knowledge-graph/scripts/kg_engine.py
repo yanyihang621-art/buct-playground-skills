@@ -368,6 +368,24 @@ def compile_kg(
             "aliases": aliases_in,
         })
 
+    # Build type preferences from base_kg + Pass 1 entities so Pass 2 doesn't create duplicate Concept nodes
+    local_type_pref: Dict[Tuple[str, str], str] = {}
+    global_type_pref: Dict[str, str] = {}
+    for bn in nodes:
+        if bn["entity_type"].endswith("Instance"):
+            continue
+        b_et = bn["entity_type"]
+        b_ck = bn["canonical_key"]
+        if b_et != "Concept":
+            for b_sid in bn.get("source_ids", []):
+                local_type_pref.setdefault((b_sid, b_ck), b_et)
+            global_type_pref.setdefault(b_ck, b_et)
+    for ent in verified_entities:
+        ck = _concept_key(ent["label"], ent["sid"])
+        if ent["etype"] != "Concept":
+            local_type_pref.setdefault((ent["sid"], ck), ent["etype"])
+            global_type_pref.setdefault(ck, ent["etype"])
+
     # Pass 2: verify relations
     verified_relations: List[Dict[str, Any]] = []
     for idx, rel in enumerate(draft.get("relations", []), 1):
@@ -376,8 +394,21 @@ def compile_kg(
         subj = str(rel.get("subject") or rel.get("source") or "").strip()
         obj = str(rel.get("object") or rel.get("target") or "").strip()
         rtype = str(rel.get("relation") or rel.get("relation_type") or rel.get("predicate") or "").strip()
-        stype = str(rel.get("subject_type") or "Concept").strip()
-        otype = str(rel.get("object_type") or "Concept").strip()
+        sid, pid, quote, extra_ev = _extract_provenance(rel)
+        raw_stype = str(rel.get("subject_type") or "").strip()
+        raw_otype = str(rel.get("object_type") or "").strip()
+        s_ck = _concept_key(subj, sid) if (subj and sid) else ""
+        o_ck = _concept_key(obj, sid) if (obj and sid) else ""
+        stype = (
+            raw_stype
+            if (raw_stype and raw_stype != "Concept")
+            else local_type_pref.get((sid, s_ck), global_type_pref.get(s_ck, raw_stype or "Concept"))
+        )
+        otype = (
+            raw_otype
+            if (raw_otype and raw_otype != "Concept")
+            else local_type_pref.get((sid, o_ck), global_type_pref.get(o_ck, raw_otype or "Concept"))
+        )
         polarity = str(rel.get("polarity") or "affirmative").strip().lower()
         if polarity not in ("affirmative", "negative"):
             polarity = "affirmative"
@@ -386,7 +417,6 @@ def compile_kg(
             warnings.append({"code": "nonstandard_evidence_strength", "index": idx, "value": strength})
         if rtype not in rel_meta:
             warnings.append({"code": "custom_relation_used", "index": idx, "relation": rtype})
-        sid, pid, quote, extra_ev = _extract_provenance(rel)
         conds = [str(c).strip() for c in (rel.get("conditions") or []) if str(c).strip()]
         if not subj or not obj or not rtype or not sid:
             must_fix.append({"code": "invalid_relation", "index": idx, "message": "Relation missing subject/object/relation/source_id."})
@@ -416,24 +446,41 @@ def compile_kg(
             "strength": strength, "sid": sid, "anchor": anc,
         })
 
-    # Determine which INSTANCE_CONCEPTS appear across >=2 distinct papers -> split into Concept + Instance nodes
-    occurrences: Dict[Tuple[str, str], set[str]] = {}
+    # Determine which INSTANCE_CONCEPTS appear across >=2 distinct papers -> unify type & split into Concept + Instance nodes
+    occurrences_by_ck: Dict[str, set[str]] = {}
+    type_cands_by_ck: Dict[str, List[Tuple[str, str]]] = {}
+    for bn in nodes:
+        if bn["entity_type"] in INSTANCE_CONCEPTS and bn["canonical_key"] not in allow_instance_merge_keys:
+            occurrences_by_ck.setdefault(bn["canonical_key"], set()).update(bn["source_ids"])
+            for b_sid in sorted(bn["source_ids"]):
+                type_cands_by_ck.setdefault(bn["canonical_key"], []).append((b_sid, bn["entity_type"]))
     for ent in verified_entities:
         if ent["etype"] in INSTANCE_CONCEPTS:
             ck = _concept_key(ent["label"], ent["sid"])
             if ck not in allow_instance_merge_keys:
-                occurrences.setdefault((ck, ent["etype"]), set()).add(ent["sid"])
+                occurrences_by_ck.setdefault(ck, set()).add(ent["sid"])
+                type_cands_by_ck.setdefault(ck, []).append((ent["sid"], ent["etype"]))
     for rel in verified_relations:
         for lbl, et in ((rel["subj"], rel["stype"]), (rel["obj"], rel["otype"])):
             if et in INSTANCE_CONCEPTS:
                 ck = _concept_key(lbl, rel["sid"])
                 if ck not in allow_instance_merge_keys:
-                    occurrences.setdefault((ck, et), set()).add(rel["sid"])
-    for n in nodes:
-        if n["entity_type"] in INSTANCE_CONCEPTS and n["canonical_key"] not in allow_instance_merge_keys:
-            occurrences.setdefault((n["canonical_key"], n["entity_type"]), set()).update(n["source_ids"])
+                    occurrences_by_ck.setdefault(ck, set()).add(rel["sid"])
+                    type_cands_by_ck.setdefault(ck, []).append((rel["sid"], et))
 
-    split_keys = {k for k, sids in occurrences.items() if len(sids) >= 2}
+    split_cks = {ck for ck, sids in occurrences_by_ck.items() if len(sids) >= 2}
+    unified_inst_type: Dict[str, str] = {}
+    for ck in split_cks:
+        # Preserve existing base_kg type if present; otherwise pick deterministic first sorted source_id's type
+        base_hit = next((bn["entity_type"] for bn in nodes if bn["canonical_key"] == ck and bn["entity_type"] in INSTANCE_CONCEPTS), None)
+        if base_hit:
+            unified_inst_type[ck] = base_hit
+        else:
+            cands = sorted(type_cands_by_ck.get(ck, []), key=lambda x: (x[0], x[1]))
+            if cands:
+                unified_inst_type[ck] = cands[0][1]
+
+    split_keys = {(ck, unified_inst_type[ck]) for ck in split_cks if ck in unified_inst_type}
     do_not_merge_tracker: Dict[str, Dict[str, Any]] = {
         r["generic_key"]: r for r in (base_kg or {}).get("do_not_merge_records", []) if isinstance(r, dict) and "generic_key" in r
     }
@@ -444,6 +491,12 @@ def compile_kg(
     ) -> Dict[str, Any]:
         nonlocal next_edge_num, added_edges
         key = _concept_key(label, sid)
+        if etype in INSTANCE_CONCEPTS and key in unified_inst_type:
+            etype = unified_inst_type[key]
+        elif etype == "Concept" and key in global_type_pref:
+            etype = global_type_pref[key]
+            if etype in INSTANCE_CONCEPTS and key in unified_inst_type:
+                etype = unified_inst_type[key]
         if etype.endswith("Instance") or etype in {"Condition", "Researcher", "Finding"} or re.search(r"\d\s*%", label):
             if not key.endswith(f"[{sid}]"):
                 key = f"{key} [{sid}]"
@@ -698,12 +751,53 @@ def _match_nodes(nodes: List[Dict[str, Any]], term: Optional[str], edges: Sequen
     matched = exact or [n for n, labels in named if norm and any(_canon_key(lbl) == norm for lbl in labels)]
     if not matched and len(text) > 3:
         matched = [n for n, labels in named if any(text in s for s in labels)]
-    if source_id and len(matched) == 2:
+    if source_id and len(matched) >= 2:
+        inst_child = [
+            n for n in matched
+            if n["entity_type"].endswith("Instance") and source_id in n.get("source_ids", [])
+        ]
+        if len(inst_child) == 1:
+            return inst_child
         ids = {n["node_id"] for n in matched}
         for e in edges:
-            if e["source_id"] == source_id and e["relation_type"] == "instance_of" and ids == {e["source_node"], e["target_node"]}:
+            if e["source_id"] == source_id and e["relation_type"] == "instance_of" and e["source_node"] in ids and e["target_node"] in ids:
                 return [n for n in matched if n["node_id"] == e["source_node"]]
+    if not source_id and len(matched) > 1:
+        generics = [n for n in matched if not n["entity_type"].endswith("Instance")]
+        if len(generics) == 1:
+            g_id = generics[0]["node_id"]
+            child_ids = {e["source_node"] for e in edges if e["relation_type"] == "instance_of" and e["target_node"] == g_id}
+            if all(n["node_id"] == g_id or n["node_id"] in child_ids for n in matched):
+                return generics
     return matched
+
+
+def _default_query_question(
+    query_type: str,
+    entity: Optional[str],
+    entity_a: Optional[str],
+    entity_b: Optional[str],
+    source_id: Optional[str],
+    relation: Optional[str],
+) -> str:
+    if query_type == "paper_evidence":
+        return f"What substantive claims and evidence anchors were extracted from {source_id or 'all papers'}?"
+    if query_type == "cross_paper_shared_concepts":
+        return "Which canonical concepts appear across multiple papers and which abbreviations/instances are protected from merging?"
+    if query_type == "cross_paper_comparison":
+        return f"How do different papers compare on '{entity or 'shared concepts'}' and under what conditions?"
+    if query_type == "entity_neighborhood":
+        return f"What is the direct verified neighborhood for '{entity or 'hub entity'}'?"
+    if query_type == "method_metric_comparison":
+        return "What quantitative or directional effects on metrics are directly evidenced in the corpus?"
+    if query_type == "conflict_and_boundary_audit":
+        return "What cross-paper contradictions, unreported outcomes, negative findings, and corpus uncertainties exist?"
+    if query_type == "relation_evidence_probe":
+        rel_str = relation or "any relation"
+        return f"Does direct evidence link '{entity_a}' -[{rel_str}]-> '{entity_b}'?"
+    if query_type == "path_search":
+        return f"Is there a verified path connecting '{entity_a}' and '{entity_b}'?"
+    return f"Execute graph query '{query_type}'."
 
 
 def execute_query(
@@ -717,10 +811,14 @@ def execute_query(
     direction: str = "either",
     relation: Optional[str] = None,
     max_hops: int = 3,
+    question: Optional[str] = None,
 ) -> Dict[str, Any]:
     nodes = kg.get("nodes", [])
     edges = kg.get("edges", [])
     node_map = {n["node_id"]: n for n in nodes}
+    if not entity and entity_a and query_type in ("entity_neighborhood", "cross_paper_comparison"):
+        entity = entity_a
+    q_text = (question or "").strip() or _default_query_question(query_type, entity, entity_a, entity_b, source_id, relation)
 
     if source_id is not None:
         nodes = [n for n in nodes if source_id in n.get("source_ids", [])]
@@ -747,9 +845,15 @@ def execute_query(
 
     if query_type == "paper_evidence":
         rows = [fmt_edge(e) for e in edges if e["relation_type"] != "instance_of"]
+        ans_sum = (
+            f"{source_id or 'Corpus'} yields {len(rows)} verified substantive relations."
+            if rows
+            else f"No substantive relations extracted for {source_id or 'corpus'}."
+        )
         return {
-            "query_id": query_id, "query_type": query_type, "source_id": source_id,
+            "query_id": query_id, "query_type": query_type, "question": q_text, "source_id": source_id,
             "answer_status": "supported" if rows else "no_relations_extracted",
+            "answer_summary": ans_sum,
             "hit_count": len(rows), "evidence_edges": rows,
         }
 
@@ -761,12 +865,20 @@ def execute_query(
             }
             for n in nodes if len(n.get("source_ids", [])) >= 2
         ]
+        dnm = kg.get("do_not_merge_records", [])
+        ans_sum = (
+            f"{len(shared)} shared concept(s) verified across >=2 papers ({', '.join(s['label'] for s in shared[:5])}); "
+            f"{len(dnm)} protected do-not-merge record(s)."
+            if shared
+            else f"No shared concepts across >=2 papers; {len(dnm)} protected do-not-merge record(s)."
+        )
         return {
-            "query_id": query_id, "query_type": query_type,
+            "query_id": query_id, "query_type": query_type, "question": q_text,
             "answer_status": "supported" if shared else "no_shared_concepts_found",
+            "answer_summary": ans_sum,
             "hit_count": len(shared), "shared_concepts": shared,
             "merge_decisions": kg.get("merge_decisions", []),
-            "do_not_merge_records": kg.get("do_not_merge_records", []),
+            "do_not_merge_records": dnm,
         }
 
     if query_type == "cross_paper_comparison":
@@ -785,9 +897,15 @@ def execute_query(
                 "concept": cn["label"], "entity_type": cn["entity_type"],
                 "source_ids": cn["source_ids"], "per_paper_evidence": by_paper,
             })
+        ans_sum = (
+            f"Compared {len(comparisons)} shared concept(s) across papers while preserving per-paper experimental instances."
+            if comparisons
+            else f"No shared cross-paper concepts matched '{entity or 'all'}'."
+        )
         return {
-            "query_id": query_id, "query_type": query_type, "target": entity,
+            "query_id": query_id, "query_type": query_type, "question": q_text, "target": entity,
             "answer_status": "supported" if comparisons else "no_shared_concepts_found",
+            "answer_summary": ans_sum,
             "hit_count": len(comparisons), "comparisons": comparisons,
             "do_not_merge_records": kg.get("do_not_merge_records", []),
         }
@@ -798,8 +916,10 @@ def execute_query(
             matches = _match_nodes(nodes, entity, edges, source_id)
             if len(matches) > 1:
                 return {
-                    "query_id": query_id, "query_type": query_type, "target": entity,
-                    "answer_status": "ambiguous_entity", "hit_count": 0,
+                    "query_id": query_id, "query_type": query_type, "question": q_text, "target": entity,
+                    "answer_status": "ambiguous_entity",
+                    "answer_summary": f"Entity '{entity}' is ambiguous across {len(matches)} distinct scoped nodes.",
+                    "hit_count": 0,
                     "candidates": [{"node_id": n["node_id"], "label": n["label"], "source_ids": n["source_ids"]} for n in matches],
                 }
             target_node = matches[0] if matches else None
@@ -811,12 +931,18 @@ def execute_query(
             cands = [n for n in nodes if n["entity_type"] != "Researcher"] or nodes
             target_node = max(cands, key=lambda n: deg.get(n["node_id"], 0))
         if target_node is None:
-            return {"query_id": query_id, "query_type": query_type, "target": entity, "answer_status": "entity_not_found_unverifiable", "hit_count": 0, "subgraph_edges": []}
+            return {
+                "query_id": query_id, "query_type": query_type, "question": q_text, "target": entity,
+                "answer_status": "entity_not_found_unverifiable",
+                "answer_summary": f"Entity '{entity}' not found in verified graph.",
+                "hit_count": 0, "subgraph_edges": [],
+            }
         members = rep_ids(target_node["node_id"])
         rel_edges = [fmt_edge(e) for e in edges if e["source_node"] in members or e["target_node"] in members]
         return {
-            "query_id": query_id, "query_type": query_type, "target": target_node["label"],
+            "query_id": query_id, "query_type": query_type, "question": q_text, "target": target_node["label"],
             "answer_status": "supported" if rel_edges else "isolated_node",
+            "answer_summary": f"Target '{target_node['label']}' ({target_node['entity_type']}) has {len(rel_edges)} linked edge(s) across {target_node.get('source_ids', [])}.",
             "hit_count": len(rel_edges), "target_node": target_node, "subgraph_edges": rel_edges,
         }
 
@@ -824,8 +950,9 @@ def execute_query(
         metric_rels = {"achieves", "increases", "decreases", "inhibits", "outperforms", "catalyzes", "comparable_to", "differs_from"}
         rows = [fmt_edge(e) for e in edges if e["relation_type"] in metric_rels]
         return {
-            "query_id": query_id, "query_type": query_type,
+            "query_id": query_id, "query_type": query_type, "question": q_text,
             "answer_status": "supported" if rows else "no_metric_edges_unverifiable",
+            "answer_summary": f"Found {len(rows)} metric/effect relation(s) grounded in corpus evidence." if rows else "No quantitative or directional metric relations extracted.",
             "hit_count": len(rows), "comparison_rows": rows,
         }
 
@@ -838,7 +965,8 @@ def execute_query(
         conflicts = [c for c in kg.get("conflicts", []) if source_id is None or source_id in c.get("sources", [])]
         unknowns = [u for u in kg.get("uncertainties", []) if source_id is None or u.get("source_id") == source_id]
         return {
-            "query_id": query_id, "query_type": query_type, "answer_status": "supported",
+            "query_id": query_id, "query_type": query_type, "question": q_text, "answer_status": "supported",
+            "answer_summary": f"Audit recorded {len(conflicts)} conflict(s), {len(boundaries)} boundary/unreported statement(s), and {len(unknowns)} uncertainty note(s).",
             "hit_count": len(conflicts) + len(boundaries) + len(unknowns),
             "evidence_strength_breakdown": sc, "conflicts": conflicts,
             "boundary_evidence": boundaries, "uncertainties": unknowns,
@@ -850,7 +978,12 @@ def execute_query(
         left = _match_nodes(nodes, entity_a, edges, source_id)
         right = _match_nodes(nodes, entity_b, edges, source_id)
         if len(left) > 1 or len(right) > 1:
-            return {"query_id": query_id, "query_type": query_type, "entity_a": entity_a, "entity_b": entity_b, "answer_status": "ambiguous_entity", "hit_count": 0, "evidence_edges": []}
+            return {
+                "query_id": query_id, "query_type": query_type, "question": q_text, "entity_a": entity_a, "entity_b": entity_b,
+                "answer_status": "ambiguous_entity",
+                "answer_summary": f"Ambiguous endpoint match for '{entity_a}' ({len(left)}) or '{entity_b}' ({len(right)}).",
+                "hit_count": 0, "evidence_edges": [],
+            }
         left_ids = rep_ids(left[0]["node_id"]) if left else set()
         right_ids = rep_ids(right[0]["node_id"]) if right else set()
         matches = []
@@ -864,10 +997,11 @@ def execute_query(
             if fwd or (direction == "either" and bwd):
                 matches.append(fmt_edge(e))
         return {
-            "query_id": query_id, "query_type": query_type, "entity_a": entity_a, "entity_b": entity_b,
+            "query_id": query_id, "query_type": query_type, "question": q_text, "entity_a": entity_a, "entity_b": entity_b,
             "direction": direction, "relation_filter": relation,
             "has_direct_observation": any(r["evidence_strength"] in ("direct_author_evidence", "direct_tabular_evidence") for r in matches),
             "answer_status": "supported" if matches else "no_direct_evidence_unverifiable",
+            "answer_summary": f"Matched {len(matches)} verified edge(s) for '{entity_a}' -> '{entity_b}' ({direction})." if matches else f"No direct evidence links '{entity_a}' -> '{entity_b}' ({direction}).",
             "hit_count": len(matches), "evidence_edges": matches,
         }
 
@@ -875,7 +1009,12 @@ def execute_query(
         left = _match_nodes(nodes, entity_a, edges, source_id)
         right = _match_nodes(nodes, entity_b, edges, source_id)
         if not left or not right:
-            return {"query_id": query_id, "query_type": query_type, "entity_a": entity_a, "entity_b": entity_b, "answer_status": "entity_not_found_unverifiable", "hit_count": 0, "paths": []}
+            return {
+                "query_id": query_id, "query_type": query_type, "question": q_text, "entity_a": entity_a, "entity_b": entity_b,
+                "answer_status": "entity_not_found_unverifiable",
+                "answer_summary": f"Cannot search paths because endpoint '{entity_a}' or '{entity_b}' was not found.",
+                "hit_count": 0, "paths": [],
+            }
         adj: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
         for e in edges:
             adj.setdefault(e["source_node"], []).append((e["target_node"], e))
@@ -897,12 +1036,13 @@ def execute_query(
                     visited.add(nxt)
                     queue.append((nxt, [*path, edge]))
         return {
-            "query_id": query_id, "query_type": query_type, "entity_a": entity_a, "entity_b": entity_b,
+            "query_id": query_id, "query_type": query_type, "question": q_text, "entity_a": entity_a, "entity_b": entity_b,
             "answer_status": "supported" if found_paths else "no_path_found_unverifiable",
+            "answer_summary": f"Found {len(found_paths)} verified path(s) connecting '{entity_a}' and '{entity_b}'." if found_paths else f"No graph path connects '{entity_a}' and '{entity_b}' within {max_hops} hops.",
             "hit_count": len(found_paths), "paths": found_paths,
         }
 
-    return {"query_id": query_id, "query_type": query_type, "answer_status": "unsupported_query_type", "hit_count": 0}
+    return {"query_id": query_id, "query_type": query_type, "question": q_text, "answer_status": "unsupported_query_type", "answer_summary": f"Unsupported query type '{query_type}'.", "hit_count": 0}
 
 
 def execute_all_queries(kg: Dict[str, Any], custom_queries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -948,6 +1088,40 @@ def execute_all_queries(kg: Dict[str, Any], custom_queries: List[Dict[str, Any]]
             "relation": e0["relation_type"],
             "direction": "forward",
         })
+        if not any(s.get("query_type") == "path_search" for _, s in specs):
+            node_map = {n["node_id"]: n for n in kg.get("nodes", [])}
+            all_edges = kg.get("edges", [])
+            adj: Dict[str, set[str]] = {}
+            for e in all_edges:
+                adj.setdefault(e["source_node"], set()).add(e["target_node"])
+                adj.setdefault(e["target_node"], set()).add(e["source_node"])
+            candidate_pair = None
+            for start_n in kg.get("nodes", []):
+                if start_n["entity_type"].endswith("Instance"):
+                    continue
+                sid_start = start_n["node_id"]
+                q: deque = deque([(sid_start, 0)])
+                seen_bfs = {sid_start}
+                while q:
+                    cur, dist = q.popleft()
+                    if dist >= 2 and cur in node_map and not node_map[cur]["entity_type"].endswith("Instance"):
+                        candidate_pair = (node_map[sid_start]["label"], node_map[cur]["label"])
+                        break
+                    if dist < 3:
+                        for nxt in sorted(adj.get(cur, ())):
+                            if nxt not in seen_bfs:
+                                seen_bfs.add(nxt)
+                                q.append((nxt, dist + 1))
+                if candidate_pair:
+                    break
+            if candidate_pair is None:
+                candidate_pair = (
+                    node_map.get(e0["source_node"], {}).get("label", e0["source_node"]),
+                    node_map.get(e0["target_node"], {}).get("label", e0["target_node"]),
+                )
+            ps_spec = {"query_type": "path_search", "entity_a": candidate_pair[0], "entity_b": candidate_pair[1]}
+            if execute_query(kg, query_id="_probe", **ps_spec).get("answer_status") == "supported":
+                _add_spec(None, ps_spec)
 
     results = []
     for qid, spec in specs:
@@ -1053,6 +1227,40 @@ def export_to_markdown(kg: Dict[str, Any], queries: List[Dict[str, Any]]) -> str
             lines.append(f'  {e["source_node"]} -->|"{e["relation_type"]} [{e["source_id"]}]"| {e["target_node"]}')
         lines.extend(["```", ""])
 
+    if kg.get("nodes"):
+        lines.extend([
+            "## 2b. Verified Entities",
+            "",
+            "| node_id | Label | Type | Sources | Primary Anchor |",
+            "|---|---|---|---|---|",
+        ])
+        for n in kg["nodes"][:60]:
+            anc0 = (n.get("evidence_anchors") or [{}])[0]
+            anc_str = f"`{anc0.get('source_id', '')}:{anc0.get('paragraph_id', '')}`"
+            lbl = str(n["label"]).replace("|", " ")
+            lines.append(f"| `{n['node_id']}` | {lbl} | `{n['entity_type']}` | `{','.join(n.get('source_ids', []))}` | {anc_str} |")
+        lines.append("")
+
+    sub_edges = [e for e in kg.get("edges", []) if e["relation_type"] != "instance_of"]
+    if sub_edges:
+        node_lbl = {n["node_id"]: n["label"] for n in kg.get("nodes", [])}
+        lines.extend([
+            "## 2c. Substantive Evidence-Grounded Relations",
+            "",
+            "| edge_id | Subject -> Relation -> Object | Polarity & Conditions | Strength | Source Anchor | Quote Snippet |",
+            "|---|---|---|---|---|---|",
+        ])
+        for e in sub_edges[:60]:
+            subj = str(node_lbl.get(e["source_node"], e["source_node"])).replace("|", " ")
+            obj = str(node_lbl.get(e["target_node"], e["target_node"])).replace("|", " ")
+            conds = ", ".join(e.get("conditions") or []) or "none"
+            pol = f"{e.get('polarity', 'affirmative')} ({conds})".replace("|", " ")
+            qt = str(e.get("quote_snippet", "")[:140]).replace("|", " ").replace("\n", " ")
+            lines.append(
+                f"| `{e['edge_id']}` | {subj} -> `{e['relation_type']}` -> {obj} | {pol} | `{e.get('evidence_strength')}` | `{e['source_id']}:{e['paragraph_id']}` | {qt} |"
+            )
+        lines.append("")
+
     lines.extend([
         "## 3. Alignment & Do-Not-Merge Audit",
         "",
@@ -1073,6 +1281,10 @@ def export_to_markdown(kg: Dict[str, Any], queries: List[Dict[str, Any]]) -> str
     lines.extend(["## 5. Executed Graph Queries", ""])
     for q in queries:
         lines.append(f"### `{q.get('query_id')}` — `{q.get('query_type')}` (`{q.get('answer_status')}`, hits: {q.get('hit_count')})")
+        if q.get("question"):
+            lines.append(f"- **Question:** {q['question']}")
+        if q.get("answer_summary"):
+            lines.append(f"- **Answer:** {q['answer_summary']}")
         rows = q.get("subgraph_edges") or q.get("evidence_edges") or q.get("comparison_rows") or []
         for row in rows[:8]:
             subj = row.get("subject", row.get("source", ""))
@@ -1101,9 +1313,9 @@ def render_preview(kg: Dict[str, Any], target: Path) -> bool:
     selected: List[Dict[str, Any]] = []
     for level in range(max(map(len, by_source.values()))):
         selected.extend(rows[level] for rows in by_source.values() if len(rows) > level)
-        if len(selected) >= 10:
+        if len(selected) >= 14:
             break
-    selected = selected[:10]
+    selected = selected[:14]
     nodes = {n["node_id"]: n for n in kg["nodes"]}
     dark, soft, teal = (0.09, 0.16, 0.23), (0.29, 0.37, 0.44), (0.04, 0.39, 0.39)
     palette = [(0.12, 0.42, 0.62), (0.65, 0.32, 0.15), (0.20, 0.52, 0.32), (0.48, 0.26, 0.60)]
@@ -1111,7 +1323,7 @@ def render_preview(kg: Dict[str, Any], target: Path) -> bool:
 
     doc = fitz.open()
     try:
-        page = doc.new_page(width=880, height=94 + 75 * len(selected))
+        page = doc.new_page(width=880, height=112 + 75 * len(selected))
 
         def put(x: float, y: float, value: str, size: float = 10, color=dark, bold: bool = False) -> None:
             font = "china-s" if any(ord(ch) > 255 for ch in value) else ("hebo" if bold else "helv")
@@ -1140,8 +1352,15 @@ def render_preview(kg: Dict[str, Any], target: Path) -> bool:
         covered = len({e["source_id"] for e in selected})
         total = sum(map(len, by_source.values()))
         put(26, 56, f"{len(selected)} of {total} substantive edges  |  {covered} of {len(kg['sources_manifest'])} sources", 11, soft)
+        leg_x = 26.0
+        for sm in kg.get("sources_manifest", [])[:5]:
+            sid_lbl = str(sm.get("source_id", ""))
+            sc_leg = paper_colors.get(sid_lbl, teal)
+            page.draw_rect(fitz.Rect(leg_x, 65, leg_x + 10, 74), color=sc_leg, fill=sc_leg)
+            put(leg_x + 14, 73, sid_lbl, 9, sc_leg, bold=True)
+            leg_x += max(72.0, 26.0 + 7.2 * len(sid_lbl))
         for i, edge in enumerate(selected):
-            top = 74 + 75 * i
+            top = 92 + 75 * i
             scolor = paper_colors.get(edge["source_id"], teal)
             for x, node_key in ((26, "source_node"), (564, "target_node")):
                 node = nodes[edge[node_key]]
@@ -1152,8 +1371,13 @@ def render_preview(kg: Dict[str, Any], target: Path) -> bool:
             mid_y = top + 28
             page.draw_line((312, mid_y), (561, mid_y), color=scolor, width=1.3)
             page.draw_polyline([(554, mid_y - 3), (561, mid_y), (554, mid_y + 3)], color=scolor, width=1.3)
-            put(326, top + 20, edge["relation_type"].replace("_", " "), 10, scolor, bold=True)
-            put(26, top + 62, f"[{edge['source_id']}:{edge['paragraph_id']}] {edge['edge_id']} ({edge['evidence_strength']})", 8.5, soft)
+            rel_txt = edge["relation_type"].replace("_", " ")
+            if edge.get("polarity") == "negative":
+                rel_txt = f"[NEG] {rel_txt}"
+            put(326, top + 20, rel_txt, 10, scolor, bold=True)
+            cond_txt = f" | cond: {', '.join(edge['conditions'][:2])}" if edge.get("conditions") else ""
+            meta_line = f"[{edge['source_id']}:{edge['paragraph_id']}] {edge['edge_id']} ({edge['evidence_strength']}){cond_txt}"
+            put(26, top + 62, meta_line[:118], 8.5, soft)
         page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False).save(str(target))
     finally:
         doc.close()

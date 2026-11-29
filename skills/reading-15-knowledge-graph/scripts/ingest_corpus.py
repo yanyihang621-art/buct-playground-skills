@@ -645,25 +645,95 @@ def _read_manifest(parent: Path, root: Path, out: Path, ocr: str) -> List[Dict[s
     entries = _manifest_entries(data)
     by_id: Dict[str, Dict[str, Any]] = {}
     by_file: Dict[Path, str] = {}
+    matched_entry_idxs: set[int] = set()
+
+    def _entry_sid(entry: Dict[str, Any], index: int) -> str:
+        return str(entry.get("source_id") or entry.get("paper_id") or entry.get("id") or f"paper_{index}")
+
+    def _canon_doi(val: Any) -> str:
+        return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", str(val or "").strip().casefold())
+
     for index, entry in enumerate(entries, start=1):
-        sid = str(entry.get("source_id") or entry.get("paper_id") or entry.get("id") or f"paper_{index}")
+        sid = _entry_sid(entry, index)
         by_id[sid] = entry
         name = _entry_path(entry)
         if name:
             path = _local_path(root, parent, name)
             if path and path.suffix.lower() in PAPER_EXTENSIONS and path.name not in {"material.json", "corpus-manifest.json"}:
                 by_file[path] = sid
+                matched_entry_idxs.add(index - 1)
 
-    for name, sid in (
-        ("primary-material.json", "paper_1"),
-        ("secondary-material.json", "paper_2"),
-        ("secondary-publisher.xml", "paper_2"),
-    ):
-        path = _local_path(root, parent, name)
-        if path:
-            if name.endswith(".xml") and (parent / "secondary-material.json").is_file():
+    fallback_slots = (
+        ("primary-material.json", "paper_1", "primary"),
+        ("secondary-material.json", "paper_2", "secondary"),
+        ("primary-publisher.xml", "paper_1", "primary"),
+        ("secondary-publisher.xml", "paper_2", "secondary"),
+    )
+    for fname, default_sid, role_hint in fallback_slots:
+        path = _local_path(root, parent, fname)
+        if not path:
+            continue
+        if fname.endswith(".xml") and (parent / fname.replace("-publisher.xml", "-material.json")).is_file():
+            continue
+        if path in by_file:
+            continue
+        chosen_sid = None
+        probe_sid, probe_doi = None, ""
+        if path.suffix.lower() == ".json":
+            try:
+                raw_probe = json.loads(path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_probe, dict):
+                    probe_sid = str(raw_probe.get("source_id") or raw_probe.get("paper_id") or "").strip() or None
+                    probe_doi = _canon_doi(raw_probe.get("doi"))
+            except (OSError, ValueError):
+                pass
+        for idx0, entry in enumerate(entries):
+            if idx0 in matched_entry_idxs:
                 continue
-            by_file.setdefault(path, sid)
+            esid = _entry_sid(entry, idx0 + 1)
+            edoi = _canon_doi(entry.get("doi"))
+            role_val = str(entry.get("role") or esid).casefold()
+            if (probe_sid and esid == probe_sid) or (probe_doi and edoi and edoi == probe_doi) or role_hint in role_val:
+                chosen_sid = esid
+                matched_entry_idxs.add(idx0)
+                break
+        if chosen_sid is None:
+            pos_idx = 0 if role_hint == "primary" else 1
+            if pos_idx < len(entries) and pos_idx not in matched_entry_idxs:
+                chosen_sid = _entry_sid(entries[pos_idx], pos_idx + 1)
+                matched_entry_idxs.add(pos_idx)
+        by_file[path] = chosen_sid or default_sid
+
+    xml_meta_notes: Dict[str, List[Dict[str, str]]] = {}
+    for xp in parent.glob("*.xml"):
+        if not xp.is_file():
+            continue
+        try:
+            xnotes = _extract_jats_xml_notes(xp)
+            xroot = ET.fromstring(xp.read_text(encoding="utf-8", errors="replace"))
+            for el in xroot.iter():
+                el.tag = el.tag.rsplit("}", 1)[-1]
+            doi_el = xroot.find(".//article-id[@pub-id-type='doi']")
+            xdoi = _canon_doi("".join(doi_el.itertext())) if doi_el is not None else ""
+            if xdoi:
+                xml_meta_notes[f"doi:{xdoi}"] = xnotes
+            xml_meta_notes[f"file:{xp.name}"] = xnotes
+        except Exception:
+            pass
+
+    def _attach_xml_notes(sid: str, doi: Any, src_name: str) -> List[Dict[str, str]]:
+        cdoi = _canon_doi(doi)
+        if cdoi and f"doi:{cdoi}" in xml_meta_notes:
+            return xml_meta_notes[f"doi:{cdoi}"]
+        if src_name == "primary-material.json" and "file:primary-publisher.xml" in xml_meta_notes:
+            return xml_meta_notes["file:primary-publisher.xml"]
+        if src_name == "secondary-material.json" and "file:secondary-publisher.xml" in xml_meta_notes:
+            return xml_meta_notes["file:secondary-publisher.xml"]
+        if ("primary" in sid.casefold() or sid == "paper_1") and "file:primary-publisher.xml" in xml_meta_notes:
+            return xml_meta_notes["file:primary-publisher.xml"]
+        if ("secondary" in sid.casefold() or sid == "paper_2") and "file:secondary-publisher.xml" in xml_meta_notes:
+            return xml_meta_notes["file:secondary-publisher.xml"]
+        return []
 
     papers: List[Dict[str, Any]] = []
     for path, default_sid in by_file.items():
@@ -681,14 +751,13 @@ def _read_manifest(parent: Path, root: Path, out: Path, ocr: str) -> List[Dict[s
             rec["declared_source_hash"] = entry.get("source_hash") or entry["sha256"]
         for paragraph in rec["paragraphs"]:
             paragraph["source_id"] = sid
-        # Attach paired secondary-publisher.xml formula/table cross-check notes to paper_2
-        sec_xml = parent / "secondary-publisher.xml"
-        if path.name == "secondary-material.json" and sec_xml.is_file():
-            rec["xml_reference_notes"] = _extract_jats_xml_notes(sec_xml)
+        if not rec.get("xml_reference_notes"):
+            rec["xml_reference_notes"] = _attach_xml_notes(sid, rec.get("doi"), path.name)
         papers.append(rec)
 
     combined = parent / "material.json"
     covered = {p["source_id"] for p in papers if p["paragraphs"]}
+    covered_dois = {_canon_doi(p.get("doi")) for p in papers if p.get("paragraphs") and _canon_doi(p.get("doi"))}
     if combined.is_file() and (not covered or set(by_id) - covered):
         combined_data = json.loads(combined.read_text(encoding="utf-8-sig"))
         _, paragraphs = _extract_paragraphs_from_json_doc(combined_data, "", jats_index=True)
@@ -699,9 +768,11 @@ def _read_manifest(parent: Path, root: Path, out: Path, ocr: str) -> List[Dict[s
                 groups.setdefault(sid, []).append(para)
         for sid, group in groups.items():
             entry = by_id.get(sid, {})
+            edoi = _canon_doi(entry.get("doi"))
+            if edoi and edoi in covered_dois:
+                continue
             papers = [p for p in papers if p["source_id"] != sid]
-            sec_xml = parent / "secondary-publisher.xml"
-            xml_notes = _extract_jats_xml_notes(sec_xml) if sid in {"paper_2", "secondary"} and sec_xml.is_file() else []
+            xml_notes = _attach_xml_notes(sid, entry.get("doi"), "")
             papers.append({
                 "source_id": sid,
                 "source_file": combined.relative_to(root).as_posix(),

@@ -151,6 +151,10 @@ def _audit_deliverables(
         if dropped:
             must_fix.append({"code": "base_node_ids_dropped", "dropped": dropped[:10], "message": "Incremental update dropped base_kg node IDs."})
 
+    # 8. Ensure answer.json empty placeholders never mask computed KG arrays
+    if kg.get("nodes") and isinstance(result.get("nodes"), list) and len(result["nodes"]) == 0:
+        must_fix.append({"code": "empty_kg_projection", "message": "result.json['nodes'] is empty despite non-empty kg.json."})
+
     return must_fix
 
 
@@ -247,8 +251,12 @@ def _assemble_result(
     # Fill contract-declared fields cleanly without clashing with custom shapes
     for key, spec in specs.items():
         if key in ans_fields:
-            result[key] = ans_fields[key]
-            continue
+            aval = ans_fields[key]
+            if key in catalog and catalog[key] not in (None, [], {}) and aval in (None, [], "", {}):
+                pass
+            else:
+                result[key] = aval
+                continue
         if key == "case_id":
             result[key] = case_id
             continue

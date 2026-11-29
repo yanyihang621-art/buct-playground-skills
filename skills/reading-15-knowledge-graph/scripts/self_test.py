@@ -248,14 +248,17 @@ def run_all_tests(out_root: Path) -> Dict[str, Any]:
             {"query_id": "q3", "query_type": "method_metric_comparison"},
         ],
     })
+    ans_tmpl5 = json.loads((t5_w / "answer_template.json").read_text(encoding="utf-8"))
+    assert "queries" not in ans_tmpl5.get("fields", {}), f"answer_template should omit auto KG keys: {ans_tmpl5}"
     write_json_atomic(t5_w / "answer.json", {
-        "fields": {"answer_summary": "Catalyst Z reduces activation energy by 20% (p_closed:c1)."},
+        "fields": {"answer_summary": "Catalyst Z reduces activation energy by 20% (p_closed:c1).", "queries": []},
         "status": "success",
     })
     rc5 = run_finalize(case5, t5_w, t5_o)
     res5 = json.loads((t5_o / "result.json").read_text(encoding="utf-8"))
     assert rc5 == 0 and not contract_issues(json.loads(case5.read_text(encoding="utf-8"))["output_contract"], res5)
     assert set(res5.keys()) == {"case_id", "status", "answer_summary", "queries"}
+    assert len(res5["queries"]) >= 3, "Empty queries=[] in answer.json must not wipe computed KG queries"
     results["t5_closed_contract"] = {"passed": True}
 
     # 6. Fault injection (6 faults caught)
@@ -372,6 +375,62 @@ def run_all_tests(out_root: Path) -> Dict[str, Any]:
     assert rc8 == 0 and res8["status"] == "success"
     assert any(isinstance(u, dict) and u.get("code") == "scope_note" for u in res8.get("uncertainties", []))
     results["t8_flexible_schema_and_status"] = {"passed": True, "status": res8["status"]}
+
+    # 9. Type unification (no Concept duplicate), positional manifest pairing, and Concept/Instance neighborhood
+    t9_in, t9_w, t9_o = out_root / "t9_in", out_root / "t9_w", out_root / "t9_out"
+    t9_in.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(t9_in / "corpus-manifest.json", {
+        "sources": [
+            {"id": "primary", "doi": "10.1000/p1", "title": "Primary Encoder Study", "license": "CC-BY-4.0"},
+            {"id": "secondary", "doi": "10.1000/p2", "title": "Secondary Encoder Followup", "license": "MIT"},
+        ]
+    })
+    write_json_atomic(t9_in / "primary-material.json", {
+        "paragraphs": [{"jats_id": "p1_a", "text": "SparseFormer achieves 91.2% F1 on DocBench under single-GPU training."}]
+    })
+    write_json_atomic(t9_in / "secondary-material.json", {
+        "paragraphs": [{"jats_id": "p2_a", "text": "SparseFormer decreases memory footprint by 35% on DocBench."}]
+    })
+    write_json_atomic(t9_in / "material.json", {
+        "paragraphs": [
+            {"source_id": "primary", "jats_id": "p1_a", "text": "SparseFormer achieves 91.2% F1 on DocBench under single-GPU training."},
+            {"source_id": "secondary", "jats_id": "p2_a", "text": "SparseFormer decreases memory footprint by 35% on DocBench."},
+        ]
+    })
+    case9 = t9_in / "case.json"
+    write_json_atomic(case9, {"case_id": "r15_t9_unification"})
+    run_prepare(t9_in, case9, t9_w, t9_o)
+    write_json_atomic(t9_w / "kg_draft.json", {
+        "entities": [
+            {"label": "SparseFormer", "entity_type": "Model", "source_id": "primary", "paragraph_id": "p1_a", "quote": "SparseFormer achieves 91.2% F1 on DocBench under single-GPU training."},
+            {"label": "SparseFormer", "entity_type": "Method", "source_id": "secondary", "paragraph_id": "p2_a", "quote": "SparseFormer decreases memory footprint by 35% on DocBench."},
+        ],
+        "relations": [
+            # Notice omitted subject_type! Must inherit Model/Method and NOT create a duplicate Concept node
+            {"subject": "SparseFormer", "relation": "evaluates_on", "object": "DocBench", "object_type": "Dataset", "source_id": "primary", "paragraph_id": "p1_a", "quote": "SparseFormer achieves 91.2% F1 on DocBench under single-GPU training."},
+            {"subject": "SparseFormer", "relation": "decreases", "object": "memory footprint", "object_type": "Metric", "source_id": "secondary", "paragraph_id": "p2_a", "quote": "SparseFormer decreases memory footprint by 35% on DocBench."},
+        ],
+        "queries": [
+            {"query_id": "q_nb", "query_type": "entity_neighborhood", "entity": "SparseFormer", "question": "How is SparseFormer studied across papers?"},
+            {"query_id": "q_comp", "query_type": "cross_paper_comparison", "entity": "SparseFormer"},
+            {"query_id": "q_aud", "query_type": "conflict_and_boundary_audit"},
+        ],
+    })
+    rc9 = run_finalize(case9, t9_w, t9_o)
+    kg9 = json.loads((t9_o / "kg.json").read_text(encoding="utf-8"))
+    eq9 = json.loads((t9_o / "executed_queries.json").read_text(encoding="utf-8"))["queries"]
+    assert rc9 == 0
+    assert len(kg9["sources_manifest"]) == 2
+    assert {sm["doi"] for sm in kg9["sources_manifest"]} == {"10.1000/p1", "10.1000/p2"}
+    assert {sm["license"] for sm in kg9["sources_manifest"]} == {"CC-BY-4.0", "MIT"}
+    sf_generics = [n for n in kg9["nodes"] if n["canonical_key"] == "sparseformer" and not n["entity_type"].endswith("Instance")]
+    assert len(sf_generics) == 1, f"Expected single unified SparseFormer node, got {sf_generics}"
+    q_nb9 = next(q for q in eq9 if q["query_id"] == "q_nb")
+    assert q_nb9["answer_status"] == "supported" and q_nb9["hit_count"] == 4
+    assert sum(1 for e in q_nb9["subgraph_edges"] if e["relation_type"] != "instance_of") == 2
+    assert q_nb9["question"] == "How is SparseFormer studied across papers?" and q_nb9["answer_summary"]
+    assert any(q["query_type"] == "path_search" and q["answer_status"] == "supported" for q in eq9)
+    results["t9_type_unification_and_manifest_pairing"] = {"passed": True, "nodes": len(kg9["nodes"]), "queries": len(eq9)}
 
     summary = {"all_passed": True, "tests": results}
     write_json_atomic(out_root / "self_test_report.json", summary)
