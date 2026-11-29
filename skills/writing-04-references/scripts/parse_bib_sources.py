@@ -28,7 +28,7 @@ from io_utils import (
 
 BIB_ENTRY_HEAD_RE = re.compile(r"@([A-Za-z]+)\s*([({])\s*([^,\s]+)\s*,")
 BIB_STRING_RE = re.compile(r"@string\s*([({])\s*([A-Za-z0-9_:-]+)\s*=\s*", re.IGNORECASE)
-PLAIN_REF_HEAD_RE = re.compile(r"^\s*(?:[\[［](\d+)[\]］]|(\d{1,4})[.、)]\s+)\s*(\S.*)$")
+PLAIN_REF_HEAD_RE = re.compile(r"^\s*(?:[\[［](\d+)[\]］]|[(（](\d{1,4})[)）]|(\d{1,4})[.、)]\s+)\s*(\S.*)$")
 
 
 def _extract_balanced_braces(text: str, pos: int) -> Tuple[str, int]:
@@ -620,8 +620,8 @@ def parse_plain_text(text: str, source: str) -> List[Dict[str, Any]]:
     for idx, line in enumerate(text.splitlines(), 1):
         m = PLAIN_REF_HEAD_RE.match(line)
         if m:
-            groups.append([idx, int(m.group(1) or m.group(2)), m.group(3)])
-        elif re.match(r"^\S.{1,170}?\(\s*(?:18|19|20)\d{2}[a-z]?\s*\)\s*[.。]", line):
+            groups.append([idx, int(m.group(1) or m.group(2) or m.group(3)), m.group(4)])
+        elif re.match(r"^\S.{1,170}?[(（]\s*(?:(?:18|19|20)\d{2}[a-z]?(?:\s*[,，]\s*[A-Za-z]+\.?(?:\s+\d{1,2})?)?|n\.d\.)\s*[)）]\s*[.。]?", line, re.I):
             groups.append([idx, None, line.strip()])
         elif groups and line.strip() and not re.match(r"^\s*(?:#{1,6}\s|\[?附录|Appendix\b)", line, re.I):
             groups[-1][2] += " " + line.strip()
@@ -637,11 +637,20 @@ def parse_plain_text(text: str, source: str) -> List[Dict[str, Any]]:
         access_date = acc_match.group(1) if acc_match else None
         fields = body[:doi_match.start()] if doi_match else body
         fields = re.sub(r"(?i)(?:doi\s*:\s*|https?://(?:dx\.)?doi\.org/)$", "", fields).strip().rstrip(".,;")
-        apa = re.match(r"^(.+?)\s*\(\s*((?:18|19|20)\d{2})[a-z]?\s*\)\s*[.。]\s*(.+)", fields)
+        apa = re.match(r"^(.+?)\s*[(（]\s*((?:18|19|20)\d{2}|n\.d\.)[a-z]?(?:\s*[,，]\s*[^)）]+)?\s*[)）]\s*[.。]?\s*(.+)", fields, re.I)
         if apa:
             author_text, year_text, remainder = apa.groups()
         else:
-            author_boundary = re.search(r"(?<!\b[A-Z])\.\s+|。\s*|\.(?=[\u4e00-\u9fff])", fields)
+            m_std = re.search(r"(?<!\b[A-Z])\.\s+|。\s*|\.(?=[\u4e00-\u9fff])", fields)
+            m_init = None
+            for cand in re.finditer(
+                r"(?<=\b[A-Z])\.\s+(?=(?:[A-Z][a-z]{1,}|[A-Z]{2,}[0-9a-z-]*|[\u4e00-\u9fff])(?!\s*,)(?!\s+(?:and|&)\b)(?:\s+|$|:))",
+                fields,
+            ):
+                if "," in fields[:cand.start()]:
+                    m_init = cand
+                    break
+            author_boundary = min((x for x in (m_std, m_init) if x is not None), key=lambda x: x.start(), default=None)
             parts = [fields[:author_boundary.start()], fields[author_boundary.end():]] if author_boundary else [fields]
             author_text, remainder = (parts if len(parts) == 2 else ("", ""))
             year_text = fields

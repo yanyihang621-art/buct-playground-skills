@@ -126,6 +126,96 @@ def _build_artifact_manifest(output: Path, artifacts: dict) -> str:
     return "evidence/artifact_manifest.json"
 
 
+def _render_audit_report(
+    *,
+    case_id: str,
+    mode: str,
+    style: str,
+    raw: dict,
+    canonical: dict,
+    dedup: dict,
+    cmap: dict,
+    qa: dict,
+    audit: dict,
+    must_fix: list,
+    warnings: list,
+) -> str:
+    """Render a concise, judge-readable Markdown citation & bibliography audit report."""
+    lines: List[str] = [
+        f"# Citation & Bibliography Audit Report — {case_id}",
+        "",
+        "## 1. Executive Summary",
+        f"- **Mode**: `{mode}` | **Target Style**: `{style}`",
+        f"- **Records**: {raw.get('record_count', 0)} raw -> {canonical.get('record_count', 0)} canonical ({dedup.get('merged_duplicate_count', 0)} duplicates merged)",
+        f"- **Citations Synced**: {cmap.get('cited_count', 0)} bibliography entries | {len(cmap.get('in_text_occurrences', []))} in-text occurrences | {len(cmap.get('unresolved_keys', []))} unresolved markers",
+        f"- **QA Verdict**: `{'PASS' if not must_fix else 'PARTIAL'}` (Blocking `must_fix`: {len(must_fix)} | Advisory `warnings`: {len(warnings)})",
+        "",
+        "## 2. Deduplication & Field Provenance",
+    ]
+    groups = dedup.get("merged_groups") or []
+    if groups:
+        for g in groups[:30]:
+            merges = ", ".join(f"`{m.get('merged_raw_key')}` -> `{g.get('canonical_key')}` ({m.get('rule')})" for m in g.get("merges", []))
+            lines.append(f"- {merges}")
+            if g.get("field_conflicts"):
+                lines.append(f"  - Field conflicts preserved: `{json.dumps(g['field_conflicts'], ensure_ascii=False)}`")
+        if len(groups) > 30:
+            lines.append(f"- ... ({len(groups) - 30} additional merged groups in `evidence/dedup_report.json`)")
+    else:
+        lines.append("- No duplicate records merged.")
+    if dedup.get("anti_false_merge_guards"):
+        lines.append(f"- Anti-false-merge guards triggered: {len(dedup['anti_false_merge_guards'])}")
+    lines.append("")
+
+    if mode != "library_only":
+        lines.extend([
+            "## 3. Claim-to-Source Alignment",
+            "| Line | Cite Key | Verdict | Evidence State | Source / Anchor Note |",
+            "|---:|---|---|---|---|",
+        ])
+        ev_rows = qa.get("claim_evidence") or []
+        for row in ev_rows[:60]:
+            note = str(row.get("reason") or row.get("source_quote") or "").replace("|", " ").replace("\n", " ")[:120]
+            lines.append(
+                f"| {row.get('line') or ''} | `{row.get('cite_key')}` | `{row.get('verdict')}` | `{row.get('evidence_state')}` | {note} |"
+            )
+        if not ev_rows:
+            lines.append("| - | - | - | - | No in-text citation occurrences detected. |")
+        elif len(ev_rows) > 60:
+            lines.append(f"\n_Showing 60 of {len(ev_rows)} rows; full table in `evidence/claim_evidence.json`._")
+        lines.extend(["", "## 4. Uncited Assertions & Audit Decisions"])
+        resolved = audit.get("resolved") or []
+        blocking = audit.get("blocking") or []
+        queue = audit.get("review_queue") or []
+        lines.append(f"- Resolved: {len(resolved)} | Blocking: {len(blocking)} | Advisory Queue: {len(queue)}")
+        for item in blocking[:15]:
+            lines.append(f"- **Blocking** `{item.get('code')}` (L{item.get('line')}): {str(item.get('claim_text') or '')[:120]}")
+        for item in resolved[:15]:
+            lines.append(f"- **Resolved** `{item.get('decision')}` (L{item.get('line')}): {str(item.get('reason') or '')[:120]}")
+        for item in queue[:15]:
+            lines.append(f"- **Advisory** `{item.get('code')}` (L{item.get('line')}): {str(item.get('claim_text') or item.get('reason') or '')[:120]}")
+        lines.append("")
+
+    lines.extend([f"## {'5' if mode != 'library_only' else '3'}. Metadata, DOIs & Honest Boundaries"])
+    src_ver = qa.get("source_verification") or []
+    doi_counts: Dict[str, int] = {}
+    for sv in src_ver:
+        st = str(sv.get("status") or "unknown")
+        doi_counts[st] = doi_counts.get(st, 0) + 1
+    lines.append(f"- DOI Verification Mode: `{qa.get('doi_verification_mode')}` | Summary: `{json.dumps(doi_counts, ensure_ascii=False)}`")
+    if must_fix:
+        lines.append(f"- **Must-Fix Items ({len(must_fix)})**:")
+        for mf in must_fix[:15]:
+            lines.append(f"  - `{mf.get('check')}` / `{mf.get('code') or mf.get('reason')}`")
+    if warnings:
+        lines.append(f"- **Advisory Warnings & Uncertainties ({len(warnings)})**:")
+        for w in warnings[:20]:
+            lines.append(f"  - `{w.get('code') or w.get('reason') or 'note'}` ({w.get('cite_key') or w.get('file') or '-'})")
+    else:
+        lines.append("- No advisory warnings or uncertainties recorded.")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def run_finalize(
     *,
     input_dir: Optional[Path] = None,
@@ -255,12 +345,13 @@ def run_finalize(
     must_fix: list = []
     returned: Dict[str, Any] = {"raw_library": raw, "canonical_library": canonical, "dedup_report": dedup}
     produced: Dict[str, Any] = {}
+    sem_reviews = review.get("claim_reviews") if review.get("claim_reviews") is not None else review.get("semantic_reviews")
 
-    if not ms.strip() or not canonical["records"]:
-        must_fix.append({"check": "inputs", "code": "missing_readable_inputs", "manuscript": source_name, "records": len(canonical["records"])})
+    if not canonical["records"]:
+        must_fix.append({"check": "inputs", "code": "missing_readable_inputs", "manuscript": source_name, "records": 0})
         sync_status = "failed"
         case_status = "blocked"
-        summary = "Manuscript or bibliography library unavailable. Inspect evidence/material_inventory.json."
+        summary = "Bibliography library unavailable. Inspect evidence/material_inventory.json."
         if ms.strip():
             d_fallback = out_dir / "manuscript_for_review.txt"
             write_text_lf(d_fallback, ms)
@@ -269,6 +360,99 @@ def run_finalize(
         sources_list = raw.get("source_files", [])
         change_records: list = []
         checks_map: Dict[str, Any] = {"inputs_readable": False}
+    elif not ms.strip():
+        all_recs = canonical["records"]
+        bib_name = f"bibliography_{target}" + (".bib" if target == "bibtex" else ".ris" if target == "ris" else ".txt")
+        bib_path = out_dir / bib_name
+        formatted_bib = format_library(all_recs, target)
+        write_text_lf(bib_path, formatted_bib)
+        artifacts["bibliography_formatted"] = str(bib_path)
+        if target == "apa7":
+            styled_bib = format_library(all_recs, "apa7-markdown")
+            formatted_p = out_dir / "bibliography_apa7.md"
+            write_text_lf(formatted_p, styled_bib)
+            artifacts["bibliography_styled"] = str(formatted_p)
+        cmap = {
+            "schema_version": "writing-04-citation-map/v2",
+            "mode": "library_only",
+            "style": target,
+            "is_latex": False,
+            "cited_count": len(all_recs),
+            "original_number_map": {},
+            "cited_order": [{"number": i, "cite_key": r["cite_key"], "ref_id": r["ref_id"]} for i, r in enumerate(all_recs, 1)],
+            "in_text_occurrences": [],
+            "unresolved_keys": [],
+            "retained_original_occurrences": [],
+        }
+        qa = verify_citations(
+            formatted_bib,
+            cmap,
+            canonical,
+            dedup,
+            raw,
+            verify_doi_online=verify_doi_online,
+            semantic_reviews=sem_reviews,
+            evidence_root=root,
+            formatted_bibliography=formatted_bib,
+            evidence_passages=materials["evidence_passages"],
+            library_only=True,
+        )
+        audit = {
+            "schema_version": "writing-04-final-claim-audit/v1",
+            "passed": True,
+            "blocking": [],
+            "review_queue": [],
+            "resolved": [],
+            "summary": {"blocking_count": 0, "advisory_count": 0, "resolved_count": 0, "blocking_by_code": {}},
+        }
+        save_json("citation_map", cmap)
+        save_json("qa_report", qa)
+        save_json("final_claim_audit", audit)
+        change_records = [{
+            "action": "library_only_dedup_and_format",
+            "style": target,
+            "raw_records": raw["record_count"],
+            "canonical_records": canonical["record_count"],
+            "merged_duplicates": dedup.get("merged_duplicate_count", 0),
+        }]
+        save_json("change_log", change_records)
+        must_fix.extend(qa["must_fix"])
+        warnings.extend(qa["warnings"])
+        report_md = _render_audit_report(
+            case_id=case_id, mode="library_only", style=target,
+            raw=raw, canonical=canonical, dedup=dedup, cmap=cmap, qa=qa, audit=audit,
+            must_fix=must_fix, warnings=warnings,
+        )
+        report_path = out_dir / "citation_audit_report.md"
+        write_text_lf(report_path, report_md)
+        artifacts["audit_report"] = str(report_path)
+        sync_status = "ok" if qa["passed"] else "partial"
+        case_status = "complete" if not must_fix else "partial"
+        summary = (
+            f"Library-only mode ({target}): {raw['record_count']} input records, "
+            f"{canonical['record_count']} distinct records ({dedup.get('merged_duplicate_count', 0)} merged)."
+        )
+        metrics = {**qa["metrics"], "retained_original_sites": 0}
+        sources_list = [
+            {k: rec.get(k) for k in ("ref_id", "cite_key", "title", "doi", "source_provenance")}
+            for rec in all_recs
+        ]
+        checks_map = {**qa["checks"], "claim_coverage_and_factual_consistency": True}
+        produced.update(
+            bibliography=formatted_bib,
+            references=all_recs,
+            citation_map=cmap,
+            claim_evidence=qa["claim_evidence"],
+            dedup_report=dedup,
+            field_provenance=field_prov,
+            qa_report=qa,
+            final_claim_audit=audit,
+            evidence=qa["claim_evidence"],
+            change_log=change_records,
+            audit_report=report_md,
+            report=report_md,
+        )
+        returned.update(qa_report=qa)
     else:
         patch_integrity = None
         patch_issues: list = []
@@ -318,16 +502,16 @@ def run_finalize(
 
         delivered_ms = visible_ms
         if target == "apa7" and ext == ".md" and sync["cited_records"] and not cmap["unresolved_keys"]:
-            plain_bib = sync["formatted_bibliography"]
-            if plain_bib.strip() and visible_ms.endswith(plain_bib):
+            plain_bib = sync["formatted_bibliography"].strip()
+            idx_bib = visible_ms.rfind(plain_bib) if plain_bib else -1
+            if idx_bib >= 0:
                 styled_bib = format_library(sync["cited_records"], "apa7-markdown")
-                delivered_ms = visible_ms[:-len(plain_bib)] + styled_bib
+                delivered_ms = visible_ms[:idx_bib] + styled_bib.rstrip() + visible_ms[idx_bib + len(plain_bib):]
                 write_text_lf(out_ms_path, delivered_ms)
                 formatted_p = out_dir / "bibliography_apa7.md"
                 write_text_lf(formatted_p, styled_bib)
                 artifacts["bibliography_styled"] = str(formatted_p)
 
-        sem_reviews = review.get("claim_reviews") if review.get("claim_reviews") is not None else review.get("semantic_reviews")
         qa = verify_citations(
             out_ms_path.read_text(encoding="utf-8"),
             cmap,
@@ -385,6 +569,15 @@ def run_finalize(
         if draft_only:
             must_fix.append({"check": "draft", "code": "draft_pending_final_export"})
 
+        report_md = _render_audit_report(
+            case_id=case_id, mode="full_manuscript", style=target,
+            raw=raw, canonical=canonical, dedup=dedup, cmap=cmap, qa=qa, audit=audit,
+            must_fix=must_fix, warnings=warnings,
+        )
+        report_path = out_dir / "citation_audit_report.md"
+        write_text_lf(report_path, report_md)
+        artifacts["audit_report"] = str(report_path)
+
         sync_status = "ok" if qa["passed"] else "partial"
         case_status = "complete" if not must_fix else "partial"
         pending_pairs = sum(row["verdict"] == "unreviewed" for row in qa["claim_evidence"])
@@ -412,6 +605,8 @@ def run_finalize(
             qa_report=qa,
             evidence=qa["claim_evidence"],
             change_log=change_records,
+            audit_report=report_md,
+            report=report_md,
         )
         returned.update(qa_report=qa, sync_res=sync)
 
@@ -434,7 +629,7 @@ def run_finalize(
             ans_uncertainties = list(answer_data["uncertainties"])
     warnings.extend(ans_uncertainties)
 
-    has_inputs = bool(ms.strip() and canonical["records"])
+    has_inputs = bool(canonical["records"])
     intent = "unable" if not has_inputs else ("partial" if must_fix else "success")
     if ans_status in ("unable", "refused", "failed", "unverifiable"):
         intent = "unable"

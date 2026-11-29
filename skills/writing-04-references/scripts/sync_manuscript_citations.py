@@ -8,28 +8,100 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import unicodedata
 
-from author_date import NARRATIVE, PAREN, parse_marker, source_suffixes
 from format_references import apa_author_family, apa_year_labels, format_library, is_author_year_style
-from io_utils import CJK_RE, normalize_title, write_json_atomic, write_text_lf
+from io_utils import CJK_RE, first_author_surname, normalize_title, write_json_atomic, write_text_lf
 
+CJK_NAME_CH = r"[\u3400-\u4e0d\u4e0f-\u548b\u548d-\u7b48\u7b4a-\u9fff]"
+LAST = rf"(?:[A-ZÀ-Þ][\w'’\-]+|{CJK_NAME_CH}{{2,6}})"
+AUTHOR = rf"{LAST}(?:[ \t]+et[ \t]+al\.?|[ \t]*等人?|(?:[ \t]*[,，、][ \t]*{LAST})*[ \t]*(?:[,，、&]|[与和]|\band\b|,?[ \t]*&)[ \t]*{LAST})?"
+YEAR = r"(?:18|19|20)\d{2}[a-z]?"
+LOC = r"(?:pp?\.|pages?|第)\s*\d+(?:\s*[-–—]\s*\d+)?(?:页)?"
+PREFIX = r"(?:(?:see|cf\.|e\.g\.|see also|参见|见)\s+|[^;()（）\n]{1,60}[,，]\s*(?:18|19|20)\d{2}[a-z]?\s*[,，]\s*(?:as cited in|转引自)\s+)?"
+AY = rf"{PREFIX}{AUTHOR}[ \t]*[,，]?[ \t]*{YEAR}(?:[ \t]*[,，][ \t]*{LOC})?"
+PAREN = rf"[(（](?P<names>{AY}(?:\s*[;；]\s*{AY})*)[)）]"
+NARRATIVE = rf"(?P<narr_names>{AUTHOR})[ \t]*[(（](?P<narr_year>{YEAR})(?:[,，]\s*(?P<narr_loc>{LOC}))?[)）]"
+ITEM = re.compile(rf"^{PREFIX}(?P<names>{AUTHOR})[ \t]*[,，]?[ \t]*(?P<year>{YEAR})(?:[ \t]*[,，][ \t]*(?P<loc>{LOC}))?$", re.I)
+
+
+def _ay_fold(name: str) -> str:
+    return unicodedata.normalize("NFKC", name).strip().casefold().replace("’", "'")
+
+
+def source_suffixes(bibliography: str, records: list[dict]) -> dict[str, set[str]]:
+    """Year letters can be mapped only to records identified in the manuscript's actual reference list."""
+    suffixes = defaultdict(set)
+    for line in bibliography.splitlines():
+        year = re.search(r"\b((?:18|19|20)\d{2}[a-z])\b", line)
+        if not year:
+            continue
+        title_line = " " + normalize_title(line) + " "
+        matches = [
+            r for r in records
+            if r.get("title") and (
+                " " + normalize_title(r["title"]) + " " in title_line
+                or (r.get("doi") and _ay_fold(r["doi"]) in _ay_fold(line))
+            )
+        ]
+        if len(matches) == 1:
+            suffixes[year[1]].add(matches[0]["cite_key"])
+    return suffixes
+
+
+def parse_marker(marker, records, suffixes):
+    if marker["narrative"]:
+        parts = [(marker["narr_names"], marker["narr_year"], marker["narr_loc"])]
+    else:
+        groups = [ITEM.fullmatch(item.strip()) for item in re.split(r"[;；]", marker["names"])]
+        if any(g is None for g in groups):
+            return [], []
+        parts = [(g["names"], g["year"], g["loc"]) for g in groups if g is not None]
+    keys, locators = [], []
+    for names, year, locator in parts:
+        et_al = bool(re.search(r"(?:\s+et al\.?|等人?)$", names, re.I))
+        stripped = re.sub(r"\s+et al\.?$|等人?$", "", names).strip()
+        people = re.split(r"\s*,\s*&\s*|\s+(?:and|&)\s+|\s*,\s*|[与和、]", stripped)
+        expected = [_ay_fold(n) for n in people if n.strip()]
+        candidates = []
+        for rec in records:
+            authors = [_ay_fold(first_author_surname([a])) for a in rec.get("authors", [])]
+            if str(rec.get("year")) != year[:4] or authors[:len(expected)] != expected:
+                continue
+            if et_al and len(authors) < 2:
+                continue
+            if not et_al and len(authors) != len(expected):
+                continue
+            if len(year) > 4 and rec["cite_key"] not in suffixes.get(year, set()):
+                continue
+            candidates.append(rec["cite_key"])
+        keys.append(candidates[0] if len(candidates) == 1 else None)
+        locators.append(locator)
+    return keys, locators
+
+
+REF_ANCHOR = "<<W04_REF_ANCHOR>>"
 HEADING = re.compile(
-    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:\d+(?:\.\d+)*[.、]?[ \t]+)?(?:references?(?: cited)?|bibliography|引用文献|参考文献(?:\s*[(（]references[)）])?)[:：]?[ \t]*$"
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*|__)?(?:\d+(?:\.\d+)*[.、]?[ \t]+)?(?:references?(?: cited)?|bibliography|引用文献|参考文献(?:\s*[(（]references[)）])?)[:：]?(?:\*\*|__)?[ \t]*$"
 )
 ENTRY = re.compile(r"(?m)^[ \t]*(?:\[(\d+)\]|(\d+)[.)、])[ \t]*(\S.*)$")
 TEX_BIB = re.compile(r"\\begin\{thebibliography\}.*?\\end\{thebibliography\}|\\bibliography\{[^}]+\}", re.S)
 NUMERIC = r"\d+(?:\s*[-–—,，;；]\s*\d+)*"
+USUP_TRANS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻–—，", "0123456789---,")
 MARKER = re.compile(
     r"(?P<literal>" + r"\x60{3}[\s\S]*?\x60{3}|\x60[^\n\x60]+\x60|\$\$[\s\S]*?\$\$|\$[^\n$]+\$|\\\[[\s\S]*?\\\])"
     r"|(?P<key>\[(?:@|CITE:)[^\]\n]+\])"
     r"|(?P<tex>\\(?:cite(?:p|t|alp|author|year)?|parencite|textcite|autocite)\*?(?:\[[^]\n]*\]){0,2}\{(?P<ids>[^}\n]+)\})"
     rf"|(?P<super><sup>\s*(?:\[(?P<sup_br>{NUMERIC})\]|(?P<sup_num>{NUMERIC}))\s*</sup>)"
+    r"|(?P<br_range>(?<![\w\\])\[(?P<br_start>\d+)\]\s*[-–—]\s*\[(?P<br_end>\d+)\](?!\s*[\(:]))"
     rf"|(?P<number>(?<![\w\\])\[(?P<numbers>{NUMERIC})\](?!\s*[\(:]))"
     rf"|(?P<attached>(?<=[\w])\[(?P<attached_numbers>{NUMERIC})\](?!\s*[\(:]))"
+    r"|(?P<usup>(?<=[A-Za-z0-9\u4e00-\u9fff.)）\]])[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:[⁻–—,，][¹²³⁴⁵⁶⁷⁸⁹⁰]+)*)"
     rf"|(?P<author>{PAREN})|(?P<narrative>{NARRATIVE})"
 )
 DOI = re.compile(r"10\.\d{4,9}/[^\s<>]+", re.I)
 CODE_VAR_PREFIX = re.compile(r"(?:^|[^A-Za-z0-9_])(?:arr|vec|idx|mat|dp|list|buf|row|col|[a-z])$")
+NON_CITE_USUP_PREFIX = re.compile(r"(?:\d|(?:^|[^A-Za-z])(?:cm|mm|km|dm|nm|μm|um|pm|fm|mg|kg|ug|ng|pg|ml|ul|dl|mol|mmol|umol|Hz|kHz|MHz|GHz|Pa|kPa|MPa|GPa|kW|MW|mW|eV|keV|MeV|[A-Za-z]))$")
 
 
 def compressed(numbers: list[int]) -> str:
@@ -42,14 +114,22 @@ def compressed(numbers: list[int]) -> str:
     return "[" + ",".join(f"{r[0]}–{r[-1]}" if len(r) >= 3 else ",".join(map(str, r)) for r in runs) + "]"
 
 
-def split_original(text: str) -> tuple[str, str]:
+def split_original_parts(text: str) -> tuple[str, str, str]:
     heading = HEADING.search(text)
     if not heading:
-        return text, ""
+        return text, "", ""
     suffix = text[heading.end():]
-    next_heading = re.search(r"(?im)^(?:#{1,6}\s+\S|(?:appendix\b|附录|致谢|acknowledg(?:e)?ments\b).*$)", suffix)
+    next_heading = re.search(
+        r"(?im)^(?:#{1,6}\s+\S|(?:\*\*|__)?(?:appendix\b|appendices\b|附录|致谢|acknowledg(?:e)?ments?\b))",
+        suffix,
+    )
     end = heading.end() + next_heading.start() if next_heading else len(text)
-    return text[:heading.start()] + text[end:], text[heading.start():end]
+    return text[:heading.start()], text[heading.start():end], text[end:]
+
+
+def split_original(text: str) -> tuple[str, str]:
+    before, mid, after = split_original_parts(text)
+    return before + after, mid
 
 
 def original_numbers(section: str, records: list[dict]) -> dict[str, str]:
@@ -280,7 +360,11 @@ def sync_manuscript(
     for record in records:
         for alias in set([record["cite_key"], *record.get("aliases", [])]):
             aliases[alias].append(record["cite_key"])
-    body, old_section = (manuscript_text, "") if is_latex else split_original(manuscript_text)
+    if is_latex:
+        body, old_section, after_refs = manuscript_text, "", ""
+    else:
+        before_refs, old_section, after_refs = split_original_parts(manuscript_text)
+        body = (before_refs.rstrip() + f"\n\n{REF_ANCHOR}\n\n" + after_refs.lstrip()) if after_refs.strip() else (before_refs + after_refs)
     old_map = original_numbers(old_section, records)
     year_suffixes = source_suffixes(old_section, records)
     issues, changes, occurrences = [], [], []
@@ -323,13 +407,26 @@ def sync_manuscript(
             keys = [k.strip() for k in marker["ids"].split(",")]
         elif marker["author"] or marker["narrative"]:
             keys, locators = parse_marker(marker, records, year_suffixes)
+        elif marker["br_range"]:
+            nums = expand_numbers(f"{marker['br_start']}-{marker['br_end']}")
+            if _is_non_citation_bracket(body, marker, nums, old_map):
+                continue
+            keys = [old_map.get(n) for n in nums]
+        elif marker["usup"]:
+            prefix = body[max(0, marker.start() - 12):marker.start()]
+            if NON_CITE_USUP_PREFIX.search(prefix):
+                continue
+            nums = expand_numbers(marker["usup"].translate(USUP_TRANS))
+            if not nums or not old_map or any(n not in old_map for n in nums):
+                continue
+            keys = [old_map.get(n) for n in nums]
         else:
             nums = expand_numbers(marker["numbers"] or marker["attached_numbers"] or marker["sup_br"] or marker["sup_num"])
             if not marker["super"] and _is_non_citation_bracket(body, marker, nums, old_map):
                 continue
             keys = [old_map.get(n) for n in nums]
         if not keys or any(len(aliases.get(k, [])) != 1 for k in keys):
-            if marker["number"] or marker["attached"] or marker["super"]:
+            if marker["number"] or marker["attached"] or marker["super"] or marker["br_range"] or marker["usup"]:
                 unsafe_number = True
             if keys and any(len(aliases.get(k, [])) == 1 for k in keys):
                 resolved = list(dict.fromkeys(aliases[k][0] for k in keys if len(aliases.get(k, [])) == 1))
@@ -404,7 +501,7 @@ def sync_manuscript(
                 "[" + "; ".join(str(n) + (", " + loc if loc else "") for n, loc in zip(nums, locators)) + "]"
                 if any(locators) else compressed(nums)
             )
-            if m["super"] or style in ("nature", "acs"):
+            if m["super"] or m["usup"] or style in ("nature", "acs"):
                 new = "<sup>" + new + "</sup>"
         parts.extend([body[last:m.start()], new])
         last = m.end()
@@ -446,9 +543,15 @@ def sync_manuscript(
         occurrences, cited, order, bibliography = [], [], {}, old_section
     elif not is_latex and cited:
         title = "## 参考文献" if re.search(r"[\u3400-\u9fff]", edited) else "## References"
-        edited = edited.rstrip() + "\n\n" + title + "\n\n" + bibliography
+        rendered_section = title + "\n\n" + bibliography
+        if REF_ANCHOR in edited:
+            edited = edited.replace(REF_ANCHOR, rendered_section.rstrip(), 1)
+        else:
+            edited = edited.rstrip() + "\n\n" + rendered_section
     elif not cited and old_section:
         edited = manuscript_text
+    if REF_ANCHOR in edited:
+        edited = re.sub(rf"\n{{0,2}}{re.escape(REF_ANCHOR)}\n{{0,2}}", "\n\n", edited)
 
     if occurrences:
         search_pos = 0

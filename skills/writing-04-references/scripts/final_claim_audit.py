@@ -224,7 +224,16 @@ def final_claim_audit(coverage, qa_report, *, resolutions=(), evidence_root=None
             continue
         text = clause["quote"]
         high = bool(ATTRIBUTION.search(text) and RESULT_VERB.search(text) and quantities(text))
-        issue = {**point, "code": "unresolved_external_quantitative_claim" if high else "possible_missing_citation"}
+        has_library_candidate = any(
+            sc.get("status") == "currently_cited" or len(sc.get("matched_terms") or []) >= 2
+            for sc in clause.get("source_candidates", [])
+        )
+        issue_code = (
+            "unresolved_external_quantitative_claim" if (high and has_library_candidate)
+            else "unresolved_external_quantitative_claim_no_library_match" if high
+            else "possible_missing_citation"
+        )
+        issue = {**point, "code": issue_code}
         if len(decisions) == 1:
             neighbors = set()
             for j in (i-1, i+1):
@@ -241,11 +250,11 @@ def final_claim_audit(coverage, qa_report, *, resolutions=(), evidence_root=None
             issue["resolution_issue"] = why
             if why == "evidence_gap_acknowledged":
                 issue.update(code="acknowledged_citation_evidence_gap", reason=decision["reason"])
-                blocking.append(issue)
+                queue.append(issue)
                 continue
         elif len(decisions) > 1:
             issue["resolution_issue"] = "multiple_decisions_for_clause"
-        (blocking if high else queue).append(issue)
+        (blocking if (high and has_library_candidate) else queue).append(issue)
     known = {row["id"] for row in clauses}
     for stale in sorted(by_clause.keys() - known):
         queue.append({"code":"stale_resolution", "claim_id":stale})

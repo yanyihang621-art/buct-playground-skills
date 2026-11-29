@@ -115,9 +115,14 @@ def _build_case_brief(
     ev_readers: list[dict],
     work_dir: Path,
 ) -> str:
+    mode = "full_manuscript" if materials.get("manuscript_source") and (canonical.get("records") is not None) else "library_only"
+    if coverage and not (coverage.get("summary") or {}).get("mode"):
+        mode_lbl = mode if coverage.get("clauses") is not None and not (coverage.get("summary") or {}).get("library_only") else "library_only"
+    else:
+        mode_lbl = "library_only" if (coverage.get("summary") or {}).get("library_only") else "full_manuscript"
     lines: List[str] = [
         f"# Case Brief — {case_id}",
-        f"- Target Citation Style: `{style}` | Manuscript: `{materials.get('manuscript_source')}` (LaTeX: `{materials.get('is_latex')}`)",
+        f"- Mode: `{mode_lbl}` | Target Citation Style: `{style}` | Manuscript: `{materials.get('manuscript_source')}` (LaTeX: `{materials.get('is_latex')}`)",
         f"- Records: {dedup.get('raw_record_count', 0)} raw -> {canonical.get('record_count', 0)} canonical ({dedup.get('merged_duplicate_count', 0)} merged)",
         f"- Dry-Sync Citations: {cmap.get('cited_count', 0)} cited, {len(cmap.get('unresolved_keys', []))} unresolved markers",
         "",
@@ -254,6 +259,7 @@ def run_prepare(
         "cited_records": [],
     }
 
+    mode = "full_manuscript" if ms.strip() else ("library_only" if canonical["records"] else "unreadable")
     visible_ms = readable_tex(project, sync["synced_manuscript"]) if project else sync["synced_manuscript"]
     coverage = analyze_claim_coverage(
         visible_ms,
@@ -261,7 +267,7 @@ def run_prepare(
         sync["citation_map"],
         evidence_passages=materials["evidence_passages"],
         manuscript_source=materials["manuscript_source"],
-    ) if ms.strip() else {"summary": {}, "clauses": []}
+    ) if ms.strip() else {"summary": {"library_only": bool(canonical["records"])}, "clauses": []}
 
     ev_readers = _export_evidence_readers(materials["evidence_passages"], work_dir)
     write_json_atomic(work_dir / "raw_library.json", raw)
@@ -307,13 +313,14 @@ def run_prepare(
 
     answer_template = {
         "fields": build_skeleton(contract, case_id, status_intent="success"),
-        "status": pick_status_value(contract, "unable" if (not ms.strip() or not canonical["records"]) else "success"),
+        "status": pick_status_value(contract, "unable" if not canonical["records"] else "success"),
         "uncertainties": [],
     }
     write_json_atomic(work_dir / "answer_template.json", answer_template)
 
     state = {
         "case_id": case_id,
+        "mode": mode,
         "input_dir": str(input_dir),
         "case_path": str(case_path),
         "work_dir": str(work_dir),
@@ -330,7 +337,7 @@ def run_prepare(
     write_json_atomic(work_dir / "prepare_state.json", state)
 
     # Immediately write early checkpoint result.json
-    all_unreadable = not ms.strip() or not canonical["records"]
+    all_unreadable = not canonical["records"]
     skeleton = build_skeleton(contract, case_id, status_intent="unable" if all_unreadable else "partial")
     if not is_closed_contract(contract):
         skeleton["parse_status"] = "failed" if all_unreadable else "ok"
@@ -340,6 +347,7 @@ def run_prepare(
 
     print(json.dumps({
         "case_id": case_id,
+        "mode": mode,
         "style": style,
         "manuscript": materials["manuscript_source"],
         "raw_records": raw["record_count"],

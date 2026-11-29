@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Consolidated 8-suite verification & baseline comparison for writing-04-references."""
+"""Consolidated 10-suite verification & baseline comparison for writing-04-references."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from claim_coverage import detect_uncited_assertion
+from final_claim_audit import final_claim_audit
 from finalize import run_finalize
 from format_references import format_library
 from io_utils import write_json_atomic, write_text_lf
+from parse_bib_sources import parse_plain_text
 from prepare import run_prepare
 from sync_manuscript_citations import apply_block_patches, build_block_manifest, sync_manuscript
 from verify_citations import verify_citations
@@ -449,8 +451,146 @@ def _t9_ars_adversarial_cases() -> Dict[str, Any]:
     }
 
 
+def _t10_v7_library_only_and_resilience(d: Path) -> Dict[str, Any]:
+    # 1. Library-only mode (no manuscript) + citation_audit_report.md generation
+    inp = d / "libonly_in"
+    inp.mkdir(parents=True, exist_ok=True)
+    bib = """@article{lin2024_main,
+  author = {Lin, Wei and Zhang, Tao},
+  title = {Electrocatalytic CO2 Reduction Stability},
+  journal = {Nature Catalysis},
+  year = {2024},
+  volume = {7},
+  pages = {100--112},
+  doi = {10.1038/s41929-024-00001-x}
+}
+"""
+    ris = """TY  - JOUR
+ID  - lin2024_dup
+AU  - Lin, Wei
+AU  - Zhang, Tao
+TI  - Electrocatalytic CO2 Reduction Stability
+JO  - Nature Catalysis
+PY  - 2024
+DO  - 10.1038/s41929-024-00001-x
+ER  -
+"""
+    write_text_lf(inp / "a.bib", bib)
+    write_text_lf(inp / "b.ris", ris)
+    write_json_atomic(inp / "case.json", {"case_id": "t10_lib_only", "style": "apa7", "bib_files": ["a.bib", "b.ris"]})
+    lib_res = _run_pipeline(inp, d / "libonly_work", d / "libonly_out", case_path=inp / "case.json")
+    audit_report = d / "libonly_out" / "citation_audit_report.md"
+    report_txt = audit_report.read_text(encoding="utf-8") if audit_report.is_file() else ""
+    ok_lib_only = (
+        lib_res["result"].get("status") in ("success", "completed")
+        and not lib_res["must_fix"]
+        and lib_res["dedup_report"]["canonical_record_count"] == 1
+        and ("library_only" in report_txt or "Library-Only" in report_txt)
+    )
+
+    # 2. Alias key + trailing punctuation tolerance + benign unmatched review is advisory
+    records = [{
+        "ref_id": "ref_0001", "cite_key": "devlin2019_bert", "aliases": ["devlin2019_bert", "devlin2018_arxiv"],
+        "entry_type": "article", "title": "BERT Pretraining", "authors": ["Jacob Devlin", "Ming-Wei Chang"],
+        "year": 2019, "venue": "NAACL", "abstract": "Bidirectional transformers improve GLUE accuracy to 80.5%.", "language": "en",
+    }]
+    syn = sync_manuscript("Bidirectional transformers improve GLUE accuracy [@devlin2019_bert].\n", {"records": records}, style="gbt7714")
+    qa_tol = verify_citations(
+        syn["synced_manuscript"], syn["citation_map"], {"records": records}, {"merged_duplicate_count": 0}, {"records": []},
+        semantic_reviews=[
+            {
+                "line": 1, "cite_key": "devlin2018_arxiv", "claim_quote": "Bidirectional transformers improve GLUE accuracy.",
+                "verdict": "supported", "source_field": "abstract",
+                "source_quote": "Bidirectional transformers improve GLUE accuracy to 80.5%.", "reason": "Matched abstract via alias.",
+            },
+            {
+                "line": 99, "cite_key": "other_unused", "claim_quote": "Benign stale note",
+                "verdict": "supported", "reason": "Leftover note from prior draft.",
+            },
+        ],
+    )
+    ok_alias_tol = (
+        qa_tol["passed"]
+        and qa_tol["metrics"]["reviewed_claim_source_pairs"] == 1
+        and any(w.get("code") == "unmatched_review_advisory" for w in qa_tol["warnings"])
+    )
+
+    # 3. Honest insufficient_evidence & no-candidate external quantitative claim stay advisory
+    cov = {
+        "manuscript_source": "ms.md",
+        "clauses": [
+            {
+                "id": "C001", "line": 3, "triage": "inspect_missing_citation",
+                "quote": "Prior studies reported a 25% gain without citing here.",
+                "markers": [], "source_candidates": [{"cite_key": "devlin2019_bert", "matched_terms": ["reported", "gain"], "status": "uncited"}],
+            },
+            {
+                "id": "C002", "line": 5, "triage": "inspect_missing_citation",
+                "quote": "Independent clinical trials observed 14.2% toxicity reduction.",
+                "markers": [], "source_candidates": [],
+            },
+        ],
+    }
+    audit = final_claim_audit(
+        cov, qa_tol,
+        resolutions=[{
+            "claim_id": "C001", "claim_quote": "Prior studies reported a 25% gain",
+            "decision": "insufficient_evidence", "reason": "Original prior clinical dataset was not supplied.",
+        }],
+    )
+    ok_audit_advisory = (
+        audit["passed"]
+        and any(q.get("code") == "acknowledged_citation_evidence_gap" for q in audit["review_queue"])
+        and any(q.get("code") == "unresolved_external_quantitative_claim_no_library_match" for q in audit["review_queue"])
+    )
+
+    # 4. Parser initials + bold heading + [1]-[3] + Unicode superscript + Appendix position preservation
+    parsed_plain = parse_plain_text(
+        "(1) Smith, J. A. Deep learning for catalysis. Nature, 2024, 620(1): 12-18.\n"
+        "王强（2024）。催化动力学建模。催化学报，45(2)：10-20。\n",
+        "plain.txt",
+    )
+    ok_plain = (
+        len(parsed_plain) == 2
+        and parsed_plain[0]["title"].startswith("Deep learning for catalysis")
+        and parsed_plain[0]["authors"]
+        and parsed_plain[0]["authors"][0].startswith("Smith, J. A")
+        and parsed_plain[1]["year"] == 2024
+    )
+    app_recs = [
+        {"ref_id": f"r{i}", "cite_key": f"k{i}", "aliases": [f"k{i}"], "entry_type": "article",
+         "title": f"Target Paper {i}", "authors": [f"Author{i}"], "year": 2020 + i, "venue": "J", "language": "en"}
+        for i in (1, 2, 3)
+    ]
+    ms_app = (
+        "Area is 10² m² and values match [1]–[3] and single¹.\n\n"
+        "**References**\n\n"
+        "[1] Author1. Target Paper 1. J, 2021.\n"
+        "[2] Author2. Target Paper 2. J, 2022.\n"
+        "[3] Author3. Target Paper 3. J, 2023.\n\n"
+        "## Appendix\n\nDetailed derivations belong at the end.\n"
+    )
+    syn_app = sync_manuscript(ms_app, {"records": app_recs}, style="gbt7714")
+    synced_app = syn_app["synced_manuscript"]
+    ok_app_sync = (
+        "10² m²" in synced_app
+        and "[1–3]" in synced_app
+        and "<sup>[1]</sup>" in synced_app
+        and "## References" in synced_app
+        and "## Appendix" in synced_app
+        and synced_app.index("## References") < synced_app.index("## Appendix")
+    )
+    return {
+        "passed": all([ok_lib_only, ok_alias_tol, ok_audit_advisory, ok_plain, ok_app_sync]),
+        "library_only": ok_lib_only,
+        "alias_and_punctuation_tolerance": ok_alias_tol,
+        "audit_advisory_non_blocking": ok_audit_advisory,
+        "plain_parser_and_appendix_sync": ok_plain and ok_app_sync,
+    }
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run writing-04-references 9-suite test suite.")
+    parser = argparse.ArgumentParser(description="Run writing-04-references 10-suite test suite.")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--compare-baseline", action="store_true")
     args = parser.parse_args()
@@ -465,8 +605,9 @@ def main() -> int:
     t7 = _t7_negative_qa_tests(t1["res"])
     t8 = _t8_worked_example(root / "t8")
     t9 = _t9_ars_adversarial_cases()
+    t10 = _t10_v7_library_only_and_resilience(root / "t10")
 
-    all_ok = all([t1["passed"], t2["passed"], t3["passed"], t4["passed"], t5["passed"], t6["passed"], *t7.values(), t8["passed"], t9["passed"]])
+    all_ok = all([t1["passed"], t2["passed"], t3["passed"], t4["passed"], t5["passed"], t6["passed"], *t7.values(), t8["passed"], t9["passed"], t10["passed"]])
     summary: Dict[str, Any] = {
         "all_passed": all_ok,
         "suites": {
@@ -479,6 +620,7 @@ def main() -> int:
             "t7_negative_qa_tests": t7,
             "t8_worked_example": t8,
             "t9_ars_adversarial_cases": t9,
+            "t10_v7_library_only_and_resilience": t10,
         },
     }
     if args.compare_baseline:

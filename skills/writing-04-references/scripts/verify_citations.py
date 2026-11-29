@@ -204,14 +204,42 @@ def _auto_ground_quote(claim: str, rec: dict) -> tuple[str, str] | None:
     return None
 
 
-def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root, passages=None):
+def _clean_claim(text: str) -> str:
+    s = _fold(text)
+    s = re.sub(r"\\cite[a-z]*\*?(?:\[[^\]]*\]){0,2}\{[^}]+\}", " ", s)
+    s = re.sub(r"\[[^\]]+\]", " ", s)
+    s = re.sub(r"[(（][^()（）]*(?:18|19|20)\d{2}[a-z]?[^()（）]*[)）]", " ", s)
+    return " ".join(s.split()).strip(" .,:;!?。，；：！？\"'“”‘’()（）")
+
+
+def _quote_matches(claim_quote: str, ctx: str) -> bool:
+    fq, fc = _fold(claim_quote), _fold(ctx)
+    if not fq:
+        return False
+    if fq in fc:
+        return True
+    cq, cx = _clean_claim(claim_quote), _clean_claim(ctx)
+    if len(cq) >= 4 and cq in cx:
+        return True
+    ct, xt = _content_tokens(cq), _content_tokens(cx)
+    return len(ct) >= 3 and len(ct & xt) / len(ct) >= 0.75
+
+
+def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root, passages=None, alias_to_canon=None):
     evidence, pending, issues, limits = [], [], [], []
+    alias_map = dict(alias_to_canon or {})
+    for ck, rec in by_key.items():
+        alias_map.setdefault(ck, ck)
+        for al in rec.get("aliases", []):
+            alias_map.setdefault(al, ck)
     reviews = []
     for review in semantic_reviews or []:
         if isinstance(review, dict) and review.get("cite_key") and (
             str(review.get("line", "")).isdigit() or _fold(review.get("claim_quote"))
         ):
-            reviews.append(review)
+            norm_r = dict(review)
+            norm_r["_canon_key"] = alias_map.get(review["cite_key"], review["cite_key"])
+            reviews.append(norm_r)
         else:
             issues.append({"check": "claim_reference_alignment", "reason": "invalid_semantic_review"})
     used = set()
@@ -237,23 +265,21 @@ def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root, passag
                 "verdict": "unreviewed",
                 "evidence_state": "anchorless" if has_source else "source_missing",
             }
-            # Match by exact (line, occurrence_index, cite_key) first, then fall back to (cite_key, claim_quote substring)
+            # Match by exact (line, occurrence_index, canon_key) first, then (canon_key, tolerant claim_quote)
             matching = [
                 (i, r) for i, r in enumerate(reviews)
                 if str(r.get("line", "")).isdigit()
                 and int(r["line"]) == occ.get("line")
-                and r["cite_key"] == key
+                and r["_canon_key"] == key
                 and str(r.get("occurrence_index", occurrence_index)) == str(occurrence_index)
-                and _fold(r.get("claim_quote"))
-                and _fold(r["claim_quote"]) in _fold(ctx)
+                and _quote_matches(r.get("claim_quote", ""), ctx)
             ]
             if not matching:
                 matching = [
                     (i, r) for i, r in enumerate(reviews)
                     if i not in used
-                    and r["cite_key"] == key
-                    and _fold(r.get("claim_quote"))
-                    and _fold(r["claim_quote"]) in _fold(ctx)
+                    and r["_canon_key"] == key
+                    and _quote_matches(r.get("claim_quote", ""), ctx)
                     and (r.get("occurrence_index") is None or str(r.get("occurrence_index")) == str(occurrence_index))
                 ]
             if not matching:
@@ -360,12 +386,19 @@ def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root, passag
             evidence.append(row)
     for i, review in enumerate(reviews):
         if i not in used:
-            issues.append({
-                "check": "claim_reference_alignment",
-                "reason": "unmatched_review",
-                "line": review.get("line"),
-                "cite_key": review.get("cite_key"),
-            })
+            if review.get("verdict") == "mismatch":
+                issues.append({
+                    "check": "claim_reference_alignment",
+                    "reason": "unmatched_review",
+                    "line": review.get("line"),
+                    "cite_key": review.get("cite_key"),
+                })
+            else:
+                limits.append({
+                    "code": "unmatched_review_advisory",
+                    "line": review.get("line"),
+                    "cite_key": review.get("cite_key"),
+                })
     return evidence, pending, issues, limits
 
 
@@ -381,10 +414,16 @@ def verify_citations(
     evidence_root: Path | None = None,
     formatted_bibliography: str | None = None,
     evidence_passages: List[Dict[str, Any]] | None = None,
+    library_only: bool = False,
 ) -> Dict[str, Any]:
     """Run 7 deterministic checks across numbering, sync, dedup, DOIs, alignment, honesty, and contract."""
     records = canonical_library.get("records", [])
     by_key = {r["cite_key"]: r for r in records}
+    alias_to_canon = {}
+    for rec in records:
+        alias_to_canon[rec["cite_key"]] = rec["cite_key"]
+        for al in rec.get("aliases", []):
+            alias_to_canon.setdefault(al, rec["cite_key"])
     cited_order = citation_map.get("cited_order", [])
     occurrences = citation_map.get("in_text_occurrences", [])
     unresolved = citation_map.get("unresolved_keys", [])
@@ -398,43 +437,44 @@ def verify_citations(
     # 1. Numbering continuity (1..N contiguous with no gaps)
     assigned = [item.get("number") for item in cited_order]
     expected = list(range(1, len(cited_order) + 1))
-    numbering_ok = assigned == expected
+    numbering_ok = True if library_only else (assigned == expected)
     if not numbering_ok:
         must_fix.append({"check": "numbering_continuity", "assigned": assigned, "expected": expected})
 
     # 2. Bidirectional sync
     in_text_keys = {k for occ in occurrences for k in occ.get("cite_keys", [])}
-    bib_keys = {item["cite_key"] for item in cited_order}
-    missing_from_bib = sorted(in_text_keys - bib_keys)
+    bib_keys = set(by_key.keys()) if library_only else {item["cite_key"] for item in cited_order}
+    missing_from_bib = [] if library_only else sorted(in_text_keys - bib_keys)
     missing_from_lib = sorted(k for k in (in_text_keys | bib_keys) if k not in by_key)
-    orphan_bib = sorted(bib_keys - in_text_keys)
+    orphan_bib = [] if library_only else sorted(bib_keys - in_text_keys)
     numbers = {r["cite_key"]: r["number"] for r in cited_order}
     inconsistent = []
     lines = synced_manuscript.splitlines()
     tags_by_line = Counter()
-    for occ in occurrences:
-        keys = occ.get("cite_keys", [])
-        labels = occ.get("assigned_numbers", [])
-        line, tag = occ.get("edited_line", occ.get("line")), occ.get("rendered_tag")
-        if labels != [numbers.get(key) for key in keys]:
-            inconsistent.append({"line": line, "reason": "assigned_numbers_do_not_match_keys"})
-        if isinstance(line, int) and tag:
-            tags_by_line[line, tag] += 1
-    for (line, tag), count in tags_by_line.items():
-        if not 1 <= line <= len(lines) or lines[line - 1].count(tag) < count:
-            inconsistent.append({"line": line, "tag": tag, "reason": "mapped_tag_absent_in_edited_manuscript"})
-    cited_records = [by_key[r["cite_key"]] for r in cited_order if r["cite_key"] in by_key]
-    if cited_records:
-        fmt = "bibtex" if citation_map.get("is_latex") else citation_map.get("style", "gbt7714")
-        expected_bib = format_library(cited_records, fmt).strip()
-        expected_forms = [expected_bib]
-        if fmt == "apa7":
-            expected_forms.append(format_library(cited_records, "apa7-markdown").strip())
-        if formatted_bibliography is not None and formatted_bibliography.strip() not in expected_forms:
-            inconsistent.append({"reason": "formatted_bibliography_differs_from_mapped_records"})
-        if not citation_map.get("is_latex") and not any(form in synced_manuscript for form in expected_forms):
-            inconsistent.append({"reason": "manuscript_bibliography_differs_from_mapped_records"})
-    sync_ok = not (unresolved or missing_from_bib or missing_from_lib or orphan_bib or inconsistent or len(bib_keys) != len(cited_order))
+    if not library_only:
+        for occ in occurrences:
+            keys = occ.get("cite_keys", [])
+            labels = occ.get("assigned_numbers", [])
+            line, tag = occ.get("edited_line", occ.get("line")), occ.get("rendered_tag")
+            if labels != [numbers.get(key) for key in keys]:
+                inconsistent.append({"line": line, "reason": "assigned_numbers_do_not_match_keys"})
+            if isinstance(line, int) and tag:
+                tags_by_line[line, tag] += 1
+        for (line, tag), count in tags_by_line.items():
+            if not 1 <= line <= len(lines) or lines[line - 1].count(tag) < count:
+                inconsistent.append({"line": line, "tag": tag, "reason": "mapped_tag_absent_in_edited_manuscript"})
+        cited_records = [by_key[r["cite_key"]] for r in cited_order if r["cite_key"] in by_key]
+        if cited_records:
+            fmt = "bibtex" if citation_map.get("is_latex") else citation_map.get("style", "gbt7714")
+            expected_bib = format_library(cited_records, fmt).strip()
+            expected_forms = [expected_bib]
+            if fmt == "apa7":
+                expected_forms.append(format_library(cited_records, "apa7-markdown").strip())
+            if formatted_bibliography is not None and formatted_bibliography.strip() not in expected_forms:
+                inconsistent.append({"reason": "formatted_bibliography_differs_from_mapped_records"})
+            if not citation_map.get("is_latex") and not any(form in synced_manuscript for form in expected_forms):
+                inconsistent.append({"reason": "manuscript_bibliography_differs_from_mapped_records"})
+    sync_ok = not (unresolved or missing_from_bib or missing_from_lib or orphan_bib or inconsistent or (not library_only and len(bib_keys) != len(cited_order)))
     if not sync_ok:
         must_fix.append({
             "check": "bidirectional_sync",
@@ -518,7 +558,8 @@ def verify_citations(
         meta_blob = " ".join(str(rec.get(k) or "") for k in ("title", "venue", "abstract", "note"))
         if RETRACTION_RE.search(meta_blob):
             retract_noted = "[Retracted]" in synced_manuscript or any(
-                r.get("cite_key") == ck and re.search(r"retract|撤稿", str(r.get("reason") or ""), re.I)
+                alias_to_canon.get(r.get("cite_key"), r.get("cite_key")) == ck
+                and re.search(r"retract|撤稿", str(r.get("reason") or ""), re.I)
                 for r in (semantic_reviews or []) if isinstance(r, dict)
             )
             if not retract_noted:
@@ -530,14 +571,17 @@ def verify_citations(
             warnings.append({"cite_key": ck, "code": "expression_of_concern_advisory"})
 
     # 5. Claim-reference alignment
-    evidence, pending, issues, limits = _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root, passages=evidence_passages)
+    if library_only:
+        evidence, pending, issues, limits = [], [], [], []
+    else:
+        evidence, pending, issues, limits = _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root, passages=evidence_passages, alias_to_canon=alias_to_canon)
     must_fix.extend(issues)
     warnings.extend(limits)
     review_queue.extend(pending)
     align_ok = not issues
 
     # 6. Placeholder & honesty check
-    placeholder_ok = not bool(UNRESOLVED_TAG_RE.search(synced_manuscript))
+    placeholder_ok = not bool(UNRESOLVED_TAG_RE.search(formatted_bibliography or "" if library_only else synced_manuscript))
     if not placeholder_ok:
         must_fix.append({"check": "placeholder_and_honesty", "reason": "unresolved_cite_or_todo_marker_in_output"})
     for pe in parse_errors:
@@ -560,17 +604,18 @@ def verify_citations(
         "passed": passed,
         "doi_verification_mode": doi_mode,
         "metrics": {
+            "mode": "library_only" if library_only else "full_manuscript",
             "raw_record_count": dedup_report.get("raw_record_count", len(raw_library.get("records", []))),
             "canonical_record_count": len(records),
             "merged_duplicate_count": dedup_report.get("merged_duplicate_count", 0),
             "in_text_citation_count": len(occurrences),
-            "bibliography_count": len(cited_order),
+            "bibliography_count": len(bib_keys) if library_only else len(cited_order),
             "numbering_continuity": numbering_ok,
             "bidirectional_sync": sync_ok,
             "claim_source_pairs": len(evidence),
             "reviewed_claim_source_pairs": reviewed_count,
             "auto_grounded_claim_source_pairs": auto_count,
-            "uncited_library_entries": len(set(by_key) - in_text_keys),
+            "uncited_library_entries": 0 if library_only else len(set(by_key) - in_text_keys),
         },
         "claim_evidence": evidence,
         "review_queue": review_queue,

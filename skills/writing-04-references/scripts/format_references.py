@@ -538,8 +538,14 @@ def format_single_bibtex(rec: Dict[str, Any]) -> str:
             "techreport": "institution",
         }.get(etype, "journal")
         fields.append(f"  {vkey} = {{{rec['venue']}}}")
+    if rec.get("editors"):
+        fields.append(f"  editor = {{{' and '.join(rec['editors'])}}}")
     if rec.get("publisher") and etype != "book":
         fields.append(f"  publisher = {{{rec['publisher']}}}")
+    if rec.get("address"):
+        fields.append(f"  address = {{{rec['address']}}}")
+    if rec.get("edition"):
+        fields.append(f"  edition = {{{rec['edition']}}}")
     if rec.get("year"):
         fields.append(f"  year = {{{rec['year']}}}")
     if rec.get("volume"):
@@ -554,6 +560,8 @@ def format_single_bibtex(rec: Dict[str, Any]) -> str:
         fields.append(f"  eprint = {{{rec['arxiv_id']}}}")
     if rec.get("url"):
         fields.append(f"  url = {{{rec['url']}}}")
+    if rec.get("note"):
+        fields.append(f"  note = {{{rec['note']}}}")
     return f"@{etype}{{{rec['cite_key']},\n" + ",\n".join(fields) + "\n}"
 
 
