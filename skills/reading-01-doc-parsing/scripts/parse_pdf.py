@@ -60,7 +60,7 @@ def _render_markdown(doc_data: Dict[str, Any]) -> str:
     lines.append("")
     for blk in doc_data.get("blocks", []):
         role = blk.get("role", "body")
-        if role in ("title", "authors", "affiliation", "keywords"):
+        if role in ("title", "authors", "affiliation", "keywords", "figure_text", "publication_notice"):
             continue
         prov = f"[p.{blk['page']} | {blk['block_id']} | col:{blk.get('column')} | bbox:{blk['bbox']}]"
         if role == "heading":
@@ -125,6 +125,29 @@ def _render_tables_html(tables: Sequence[Dict[str, Any]]) -> str:
             parts.append(f"<p><small>{html_lib.escape(' '.join(tab['notes']))}</small></p>")
     parts.append("</body></html>\n")
     return "\n".join(parts)
+
+
+def _render_tables_markdown(tables: Sequence[Dict[str, Any]]) -> str:
+    if not tables:
+        return "# Extracted Tables\n\n(No tables extracted.)\n"
+    parts: List[str] = ["# Extracted Tables", ""]
+    for tab in tables:
+        cap = str(tab.get("caption") or tab.get("label") or tab["table_id"])
+        parts.append(f"## {tab['table_id']} ({tab.get('label') or tab['table_id']}): {cap} (Pages {tab.get('pages')})")
+        if tab.get("markdown"):
+            parts.append(str(tab["markdown"]).strip())
+        elif tab.get("is_image_table"):
+            parts.append(f"- **Status:** `{tab.get('status')}` (raster image table)")
+            if tab.get("crop_path"):
+                parts.append(f"- **Crop:** `{tab['crop_path']}`")
+            if tab.get("ocr_text"):
+                parts.append(f"- **OCR preview:** {tab['ocr_text']}")
+        else:
+            parts.append(f"- **Status:** `{tab.get('status')}`")
+        if tab.get("notes"):
+            parts.append(f"- **Notes:** {' '.join(str(n) for n in tab['notes'])}")
+        parts.append("")
+    return "\n".join(parts).rstrip() + "\n"
 
 
 def _build_compact_summary(doc_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -295,7 +318,9 @@ def run_parse_pipeline(
             max_pages=max_pages,
         )
 
-        # Record uncertainties from image tables, 2D formulas, garbled pages, disordered pages
+        # Record uncertainties from image tables, garbled pages, disordered pages;
+        # keep complex_2d_formula as non-blocking advisories unless no digital equations remain.
+        advisories: List[Dict[str, Any]] = []
         for anom in diagnostics.get("anomalies", []):
             uncertainties.append(
                 {
@@ -311,27 +336,34 @@ def run_parse_pipeline(
                     {
                         "code": "image_based_table",
                         "severity": "high",
-                        "pages": tab["pages"],
+                        "pages": tab["pages"], "table_id": tab["table_id"], "bbox": tab.get("bbox"),
                         "message": f"{tab['table_id']} ({tab.get('caption') or 'unlabeled'}) is a raster image table requiring OCR/vision review.",
                         "crop_path": tab.get("crop_path"),
                     }
                 )
         for eq in formulas.get("display_equations", []):
             if eq.get("has_complex_2d_layout"):
-                uncertainties.append(
+                advisories.append(
                     {
                         "code": "complex_2d_formula",
-                        "severity": "medium",
+                        "severity": "info",
                         "pages": [eq["page"]],
+                        "eq_id": eq["eq_id"],
                         "message": f"{eq['eq_id']} has multi-row 2D math layout; verify stacked fractions/matrices against crop.",
                         "crop_path": eq.get("crop_path"),
                     }
                 )
 
-        # Determine honest overall status
+        # Determine honest overall status (only genuine limits demote status to partial/unverifiable)
         total_blocks = len(layout_data.get("blocks", []))
-        high_unverified = any(
-            u["code"] in ("ocr_unavailable", "ocr_failed", "image_based_table", "garbled_font_cid")
+        blocking_codes = {
+            "ocr_unavailable", "ocr_failed", "ocr_empty", "ocr_low_confidence",
+            "image_based_table", "garbled_font_cid", "scanned_no_text",
+            "hybrid_mixed_pages", "disordered_page_numbers", "duplicate_printed_pages",
+            "page_limit",
+        }
+        has_blocking_uncertainty = any(
+            u.get("code") in blocking_codes or u.get("severity") in ("high", "critical", "medium")
             for u in uncertainties
         )
         all_pages_unreadable = (
@@ -341,7 +373,7 @@ def run_parse_pipeline(
         )
         if all_pages_unreadable:
             status = "unverifiable"
-        elif uncertainties or high_unverified:
+        elif has_blocking_uncertainty:
             status = "partial"
         else:
             status = "success"
@@ -362,6 +394,7 @@ def run_parse_pipeline(
             "formulas": formulas,
             "references": structure["references"],
             "uncertainties": uncertainties,
+            "advisories": advisories,
             "change_log": layout_data["change_log"],
         }
 
@@ -371,6 +404,7 @@ def run_parse_pipeline(
     write_text_lf(out_path / "full_text.md", _render_markdown(doc_data))
     write_json_atomic(out_path / "tables.json", doc_data["tables"])
     write_text_lf(out_path / "tables.html", _render_tables_html(doc_data["tables"]))
+    write_text_lf(out_path / "tables.md", _render_tables_markdown(doc_data["tables"]))
     write_json_atomic(out_path / "formulas.json", doc_data["formulas"])
     return doc_data
 

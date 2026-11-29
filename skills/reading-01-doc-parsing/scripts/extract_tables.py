@@ -939,6 +939,47 @@ def _merge_tables_cross_page(prev_tab: Dict[str, Any], cur_tab: Dict[str, Any]) 
                 )
 
 
+def _sort_page_tables_reading_order(
+    page_tabs: List[Dict[str, Any]], page_w: float
+) -> List[Dict[str, Any]]:
+    """Order tables on a single page in two-column XY-cut reading order."""
+    if len(page_tabs) <= 1:
+        return page_tabs
+    mid_x = page_w * 0.5
+    spanning: List[Dict[str, Any]] = []
+    in_cols: List[Dict[str, Any]] = []
+    for t in page_tabs:
+        bx0, _, bx1, _ = t["bbox"]
+        if bx0 < mid_x - 20.0 and bx1 > mid_x + 20.0:
+            spanning.append(t)
+        else:
+            in_cols.append(t)
+    if not in_cols:
+        return sorted(page_tabs, key=lambda t: (t["bbox"][1], t["bbox"][0]))
+
+    spanning.sort(key=lambda t: (t["bbox"][1], t["bbox"][0]))
+    ordered: List[Dict[str, Any]] = []
+    prev_y = -1e6
+
+    def _emit_band(band: List[Dict[str, Any]]) -> None:
+        left = sorted([t for t in band if (t["bbox"][0] + t["bbox"][2]) / 2.0 <= mid_x], key=lambda t: (t["bbox"][1], t["bbox"][0]))
+        right = sorted([t for t in band if (t["bbox"][0] + t["bbox"][2]) / 2.0 > mid_x], key=lambda t: (t["bbox"][1], t["bbox"][0]))
+        ordered.extend(left)
+        ordered.extend(right)
+
+    for sp in spanning:
+        sp_mid_y = (sp["bbox"][1] + sp["bbox"][3]) / 2.0
+        band = [t for t in in_cols if prev_y <= ((t["bbox"][1] + t["bbox"][3]) / 2.0) < sp_mid_y]
+        if band:
+            _emit_band(band)
+        ordered.append(sp)
+        prev_y = sp_mid_y
+    tail = [t for t in in_cols if ((t["bbox"][1] + t["bbox"][3]) / 2.0) >= prev_y]
+    if tail:
+        _emit_band(tail)
+    return ordered
+
+
 def extract_tables(
     pdf_path: str | Path,
     diagnostics: Dict[str, Any],
@@ -966,9 +1007,11 @@ def extract_tables(
         for idx in range(limit):
             page_num = idx + 1
             page = doc[idx]
+            page_w = float(page.rect.width)
             page_heights[page_num] = float(page.rect.height)
             page_blocks = _extract_page_text_blocks(page)
             page_blocks_cache[page_num] = page_blocks
+            page_tabs_this_page: List[Dict[str, Any]] = []
 
             cands: List[Dict[str, Any]] = []
             cands.extend(_detect_three_line_tables_fitz(page, page_num))
@@ -1015,7 +1058,7 @@ def extract_tables(
                                 }
                             )
                     tab["cell_specs"] = specs
-                per_page_tables.append(tab)
+                page_tabs_this_page.append(tab)
 
             # Detect image-based tables: Table caption near raster image not matched to vector table
             img_infos = []
@@ -1057,7 +1100,7 @@ def extract_tables(
                             pix = page.get_pixmap(dpi=300, clip=fitz.Rect(*matched_img_bbox))
                             if crops_dir is not None:
                                 crops_dir.mkdir(parents=True, exist_ok=True)
-                                crop_file = crops_dir / f"image_table_p{page_num}_n{len(per_page_tables) + 1}.png"
+                                crop_file = crops_dir / f"image_table_p{page_num}_n{len(per_page_tables) + len(page_tabs_this_page) + 1}.png"
                                 pix.save(str(crop_file))
                                 crop_path = str(crop_file)
                             else:
@@ -1066,7 +1109,7 @@ def extract_tables(
                                 pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                                 ocr_res = ocr_fn(pil_img, page_num, matched_img_bbox, crop_file)
 
-                        per_page_tables.append(
+                        page_tabs_this_page.append(
                             {
                                 "page": page_num,
                                 "pages": [page_num],
@@ -1090,6 +1133,8 @@ def extract_tables(
                                 "ocr_status": ocr_res.get("ocr_status") if ocr_res else "not_run",
                             }
                         )
+
+            per_page_tables.extend(_sort_page_tables_reading_order(page_tabs_this_page, page_w))
 
         # Merge cross-page tables
         merged_tables: List[Dict[str, Any]] = []

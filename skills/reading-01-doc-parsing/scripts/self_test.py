@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -422,6 +423,177 @@ def _run_baseline_comparison(t1_pdf: Path, t2_pdf: Path, t1_doc: Dict[str, Any],
     }
 
 
+def _test_dehyphen_and_arxiv_stamp(out_dir: Path, fixtures_dir: Path) -> Dict[str, Any]:
+    """Verify vocabulary-aware dehyphenation, publisher stamp isolation, and real-title selection."""
+    pdf_path = fixtures_dir / "t5_dehyphen_stamp.pdf"
+    doc = fitz.open()
+    p1 = doc.new_page(width=595, height=842)
+    # Left vertical arXiv stamp larger/earlier than body
+    p1.insert_text((18, 500), "arXiv:2601.12345v1 [cs.CL] 15 Jan 2026", fontsize=11, rotate=90)
+    p1.insert_text((72, 80), "Accurate Scientific Layout Parsing", fontsize=17, fontname="helv")
+    p1.insert_text((72, 110), "Alice Zhang    Bob Li", fontsize=11)
+    p1.insert_text((72, 128), "State Key Laboratory of Chemical Engineering", fontsize=10)
+    p1.insert_text((72, 165), "1. Introduction", fontsize=12)
+    p1.insert_text((72, 185), "We use a fine-tuned model in our pipeline. As a re-", fontsize=10)
+    p1.insert_text((72, 199), "sult, task-specific accuracy improves and we pre-", fontsize=10)
+    p1.insert_text((72, 213), "dict better values using this fine-", fontsize=10)
+    p1.insert_text((72, 227), "tuned and task-", fontsize=10)
+    p1.insert_text((72, 241), "specific model.", fontsize=10)
+    p1.insert_text((72, 795), "Proceedings of ACL 2026, pages 1-8. Copyright 2026 ACL.", fontsize=8)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    parsed = run_parse_pipeline(pdf_path, out_dir / "t5_out", ocr_mode="off", save_crops=False)
+    body_txt = " ".join(b["text"] for b in parsed["blocks"] if b.get("role") not in ("header", "footer"))
+    assert parsed["metadata"]["title"] == "Accurate Scientific Layout Parsing", f"Bad title: {parsed['metadata']['title']}"
+    assert "re-sult" not in body_txt and "pre-dict" not in body_txt, f"Broken dehyphenation: {body_txt}"
+    assert "result" in body_txt and "predict" in body_txt, f"Missing merged words: {body_txt}"
+    assert "fine-tuned" in body_txt and "task-specific" in body_txt, f"Lost hyphenated compounds: {body_txt}"
+    assert any("Proceedings of ACL" in h["text"] for h in parsed["headers_footers"]), "Publisher footer leaked into body"
+    return {"pass": True, "title": parsed["metadata"]["title"], "headers_footers": len(parsed["headers_footers"])}
+
+
+def _test_answer_verification_gates(out_dir: Path, fixtures_dir: Path) -> Dict[str, Any]:
+    """Verify prepare -> incomplete -> 7-check finalize, closed schema, and 5 negative fault injections."""
+    from finalize import run_finalize
+    from prepare import run_prepare
+
+    case_dir = out_dir / "t6_case"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(fixtures_dir / "t2_complex_tables.pdf", case_dir / "paper.pdf")
+    open_case = {
+        "case_id": "t6-open-001",
+        "task": "Extract F1 of Model B from Table 1 and state the yield in mW.",
+        "materials": ["paper.pdf"],
+        "output_contract": {
+            "type": "object",
+            "required": ["case_id", "status", "f1_answer", "evidence"],
+            "properties": {
+                "case_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["success", "partial", "unverifiable", "refused"]},
+                "f1_answer": {"type": "string"},
+                "evidence": {"type": "object"},
+            },
+        },
+    }
+    write_json_atomic(case_dir / "case.json", open_case)
+    work_dir = out_dir / "t6_work"
+    pub_dir = out_dir / "t6_out"
+    run_prepare(case_dir, case_dir / "case.json", work_dir, pub_dir, ocr_mode="off", save_crops=False)
+
+    early = json.loads((pub_dir / "result.json").read_text(encoding="utf-8"))
+    assert early["case_status"] == "incomplete", f"Expected incomplete early status, got {early}"
+
+    # 1. Valid grounded answer on Table 1 ("Ours-v1" -> F1 0.93)
+    idx_entries = json.loads((work_dir / "index.json").read_text(encoding="utf-8"))
+    tab1 = next(e for e in idx_entries if e.get("kind") == "table" and "Table 1" in (e.get("text") or ""))
+    row_line = next(ln for ln in tab1["text"].splitlines() if "Ours-v1" in ln)
+    write_json_atomic(work_dir / "answer.json", {
+        "fields": {"f1_answer": "Ours-v1 achieves F1 = 0.93 on Metrics / F1."},
+        "evidence": {"/f1_answer": [{"anchor": tab1["anchor"], "quote": row_line}]},
+        "table_checks": [{"paper_id": "paper_1", "table": "Table 1", "row": "Ours-v1", "column": "F1", "value": "0.93"}],
+        "case_status": "complete",
+    })
+    summ_ok, code_ok = run_finalize(case_dir / "case.json", work_dir, pub_dir)
+    assert code_ok == 0 and summ_ok["passed"] is True, f"Valid finalize failed: {summ_ok}"
+    res_ok = json.loads((pub_dir / "result.json").read_text(encoding="utf-8"))
+    # t2_complex_tables.pdf contains image-based Table 3, so honest parse_status='partial' -> case_status='partial'
+    assert res_ok["parse_status"] == "partial" and res_ok["case_status"] == "partial", res_ok
+    assert res_ok["table_checks"][0]["matches_original"] is True
+
+    # 1b. Clean digital PDF (t5) -> parse_status='ok', case_status='complete', status='success'
+    clean_dir = out_dir / "t6_clean_case"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(fixtures_dir / "t5_dehyphen_stamp.pdf", clean_dir / "paper.pdf")
+    clean_case = {
+        "case_id": "t6-clean-001",
+        "materials": ["paper.pdf"],
+        "output_contract": {
+            "type": "object",
+            "required": ["case_id", "status", "summary_answer", "evidence"],
+            "properties": {
+                "case_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["success", "partial", "unverifiable", "refused"]},
+                "summary_answer": {"type": "string"},
+                "evidence": {"type": "object"},
+            },
+        },
+    }
+    write_json_atomic(clean_dir / "case.json", clean_case)
+    cw, co = out_dir / "t6_clean_work", out_dir / "t6_clean_out"
+    run_prepare(clean_dir, clean_dir / "case.json", cw, co, ocr_mode="off", save_crops=False)
+    c_idx = json.loads((cw / "index.json").read_text(encoding="utf-8"))
+    b_res = next(e for e in c_idx if "task-specific" in (e.get("text") or ""))
+    write_json_atomic(cw / "answer.json", {
+        "fields": {"summary_answer": "The fine-tuned model improves task-specific accuracy."},
+        "evidence": {"/summary_answer": [{"anchor": b_res["anchor"], "quote": b_res["text"]}]},
+    })
+    s_clean, c_clean = run_finalize(clean_dir / "case.json", cw, co)
+    assert c_clean == 0 and s_clean["passed"] is True
+    assert s_clean["parse_status"] == "ok" and s_clean["case_status"] == "complete" and s_clean["status"] == "success", s_clean
+
+    # 2. Negative fault injections (5 gates)
+    fault_cases = {}
+    # 2a: Forged quote
+    write_json_atomic(work_dir / "answer.json", {
+        "fields": {"f1_answer": "Ours-v1 achieves F1 = 0.99."},
+        "evidence": {"/f1_answer": [{"anchor": tab1["anchor"], "quote": "Ours-v1 | 0.99 | fabricated quote"}]},
+    })
+    s_a, c_a = run_finalize(case_dir / "case.json", work_dir, out_dir / "t6_f_quote")
+    assert c_a == 1 and any(m["code"] == "unverified_quote" for m in s_a["must_fix"])
+    fault_cases["forged_quote"] = True
+
+    # 2b: Unit mismatch (mW vs MW)
+    from evidence import check_units
+    assert len(check_units("Power is 12 MW", ["Measured power was 12 mW"])) >= 1
+    fault_cases["unit_case_mismatch"] = True
+
+    # 2c: Wrong table quadruple
+    write_json_atomic(work_dir / "answer.json", {
+        "fields": {"f1_answer": "Ours-v1 achieves F1 = 0.93."},
+        "evidence": {"/f1_answer": [{"anchor": tab1["anchor"], "quote": row_line}]},
+        "table_checks": [{"paper_id": "paper_1", "table": "Table 1", "row": "Ours-v1", "column": "F1", "value": "0.12"}],
+    })
+    s_c, c_c = run_finalize(case_dir / "case.json", work_dir, out_dir / "t6_f_tab")
+    assert c_c == 1 and any(m["code"] == "table_check_mismatch" for m in s_c["must_fix"])
+    fault_cases["wrong_table_quadruple"] = True
+
+    # 2d: Missing required field without missing_information
+    write_json_atomic(work_dir / "answer.json", {"fields": {"f1_answer": ""}})
+    s_d, c_d = run_finalize(case_dir / "case.json", work_dir, out_dir / "t6_f_req")
+    assert c_d == 1 and any(m["field"] == "f1_answer" for m in s_d["must_fix"])
+    fault_cases["missing_required_field"] = True
+
+    # 2e: Closed schema additionalProperties: false
+    closed_case = {
+        "case_id": "t6-closed-001",
+        "materials": ["paper.pdf"],
+        "output_contract": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["f1_answer", "status"],
+            "properties": {
+                "f1_answer": {"type": "string"},
+                "status": {"type": "string", "enum": ["success", "partial", "unable"]},
+            },
+        },
+    }
+    write_json_atomic(case_dir / "closed_case.json", closed_case)
+    write_json_atomic(work_dir / "answer.json", {
+        "fields": {"f1_answer": "Ours-v1 F1 = 0.93"},
+        "evidence": {"/f1_answer": [{"anchor": tab1["anchor"], "quote": row_line}]},
+    })
+    closed_out = out_dir / "t6_closed"
+    s_e, c_e = run_finalize(case_dir / "closed_case.json", work_dir, closed_out)
+    assert c_e == 0
+    closed_pub = json.loads((closed_out / "result.json").read_text(encoding="utf-8"))
+    assert set(closed_pub.keys()) == {"f1_answer", "status"}, f"Closed schema leaked keys: {closed_pub.keys()}"
+    assert (closed_out / "parse_manifest.json").is_file()
+    fault_cases["closed_schema_strict"] = True
+
+    return {"pass": True, "fault_injections": fault_cases}
+
+
 def run_self_test(out_dir: Path, compare_baseline: bool = False) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     fixtures_dir = out_dir / "fixtures"
@@ -536,10 +708,34 @@ def run_self_test(out_dir: Path, compare_baseline: bool = False) -> Dict[str, An
     if compare_baseline:
         results["baseline_comparison"] = _run_baseline_comparison(t1_pdf, t2_pdf, t1_doc, t2_doc)
 
+    results["tests"]["quote_and_quantity_controls"] = _test_quote_and_quantity_checks()
     results["tests"]["t4_table_boundaries_and_sources"] = _test_page_boundaries_and_sources(out_dir, fixtures_dir)
+    results["tests"]["t5_dehyphen_and_arxiv_stamp"] = _test_dehyphen_and_arxiv_stamp(out_dir, fixtures_dir)
+    results["tests"]["t6_answer_verification_gates"] = _test_answer_verification_gates(out_dir, fixtures_dir)
 
+    results["all_passed"] = all(t.get("pass") for t in results["tests"].values())
     write_json_atomic(out_dir / "self_test_report.json", results)
     return results
+
+
+def _test_quote_and_quantity_checks():
+    from evidence import check_numbers, check_units, verify
+    from output_contract import field_conforms, pick_status_value
+
+    source = "The sensor did not exceed 28.5 mW in the second run."
+    entries = [{"paper_id": "paper_2", "anchor": "p1_b01", "kind": "block", "text": source, "page": 1}]
+    for changed in (source.replace("not ", ""), source.replace("mW", "MW"), source.replace("28.5", "28.6")):
+        assert verify(changed, "paper_2:p1_b01", "paper_1", entries)["match"] not in ("exact", "relocated")
+    assert verify(source, "paper_1:p1_b01", "paper_1", entries)["match"] == "unverified"
+    assert verify(source, "paper_2:p1_b01", "paper_1", entries)["match"] == "exact"
+    assert check_numbers("8", ["28.5"]) and check_numbers("1.000002", ["1.000003"])
+    assert check_numbers("100 million", ["100 samples"]) and check_numbers("2013", ["2015"])
+    assert not check_numbers("0.001", ["10^{−3}"]) and not check_numbers("image_table_p2_n3.png", [])
+    assert check_units("28.5 MW", [source]) and check_units("28.5 mW", ["28.5 Hz"])
+    spec = {"properties": {"status": {"enum": ["success", "unable"]}}}
+    assert pick_status_value(spec, "partial") == "unable"
+    assert not field_conforms({"type": "string", "minLength": 4}, "ab")
+    return {"pass": True}
 
 
 def main() -> int:
