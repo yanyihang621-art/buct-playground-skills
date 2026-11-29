@@ -1,4 +1,4 @@
-"""Project synchronized citations onto a Word manuscript and render the actual file."""
+"""Project synchronized citations onto a Word manuscript and render key pages for visual review."""
 
 from __future__ import annotations
 
@@ -14,18 +14,20 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-
 NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W = "{" + NS + "}"
 SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 REF_HEADING = re.compile(
     r"^(?:#{1,6}\s*)?(?:\d+(?:\.\d+)*[.、]?\s+)?(?:references?(?: cited)?|bibliography|引用文献|参考文献)"
-    r"(?:\s*[(（]references?[)）])?\s*[:：]?$", re.I
+    r"(?:\s*[(（]references?[)）])?\s*[:：]?$",
+    re.I,
 )
 BACK_MATTER = re.compile(
     r"^(?:#{1,6}\s+|Appendix\b|Appendices\b|Supplement\b|Funding\b|Acknowledg[e]?ments?\b|"
-    r"Data availability\b|Author contributions\b|Conflict of interest\b|附录|致谢|基金|利益冲突)", re.I
+    r"Data availability\b|Author contributions\b|Conflict of interest\b|附录|致谢|基金|利益冲突)",
+    re.I,
 )
+INLINE_TOKEN = re.compile(r"(<sup>.*?</sup>|\*\*.*?\*\*|\*[^*\n]+?\*)", re.S)
 
 
 def _text(p):
@@ -51,7 +53,6 @@ def _replace_run_text(p, desired):
     for node in nodes:
         offsets.append((pos, pos + len(node.text or "")))
         pos = offsets[-1][1]
-    # Apply from the right so original offsets stay valid.
     edits = difflib.SequenceMatcher(None, old, desired, autojunk=False).get_opcodes()
     for op, start, end, a, b in reversed(edits):
         if op == "equal":
@@ -135,7 +136,6 @@ def _project(source, original, synced, bibliography, destination):
             if heading != new_heading:
                 if new_heading != len(edited_body) or head_p.find(".//" + W + "sectPr") is not None:
                     raise ValueError("cannot relocate a bibliography across Word section boundaries")
-                # The synchronized manuscript placed the bibliography after its appendix.
                 body.remove(head_p)
                 position = next((i for i, child in enumerate(body) if child.tag == W + "sectPr"), len(body))
                 body.insert(position, head_p)
@@ -161,24 +161,55 @@ def _project(source, original, synced, bibliography, destination):
                 result.writestr(info, data)
 
 
-def _clean_docx(synced, destination):
-    """Build a valid editable text edition even on standard-library-only Python."""
+def _append_rich_runs(etree, p, line: str, *, bold_all: bool = False, size: str | None = None) -> None:
+    parts = INLINE_TOKEN.split(line) if not bold_all else [line]
+    for part in parts:
+        if not part:
+            continue
+        is_sup = part.startswith("<sup>") and part.endswith("</sup>")
+        is_bold = bold_all or (part.startswith("**") and part.endswith("**") and len(part) > 4)
+        is_italic = (not is_bold) and part.startswith("*") and part.endswith("*") and len(part) > 2
+        text = part[5:-6] if is_sup else part[2:-2] if (is_bold and not bold_all) else part[1:-1] if is_italic else part
+        run = etree.SubElement(p, W + "r")
+        if is_sup or is_bold or is_italic or size:
+            props = etree.SubElement(run, W + "rPr")
+            if is_bold:
+                etree.SubElement(props, W + "b")
+            if is_italic:
+                etree.SubElement(props, W + "i")
+            if is_sup:
+                etree.SubElement(props, W + "vertAlign", {W + "val": "superscript"})
+            if size:
+                etree.SubElement(props, W + "sz", {W + "val": size})
+        t = etree.SubElement(run, W + "t")
+        t.set(SPACE, "preserve")
+        t.text = text
+
+
+def _clean_docx(synced: str, destination: Path) -> None:
+    """Build a clean editable Word edition with headings, superscripts, bold, and italics."""
     ET.register_namespace("w", NS)
     document = ET.Element(W + "document")
     body = ET.SubElement(document, W + "body")
     for line in synced.splitlines():
-        is_heading = bool(re.match(r"^#{1,6}\s+", line))
-        p = _paragraph(ET, _plain_heading(line) if is_heading else line)
-        if is_heading:
-            r = p.find(W + "r")
-            props = ET.Element(W + "rPr")
-            ET.SubElement(props, W + "b")
-            ET.SubElement(props, W + "sz", {W + "val": "28"})
-            r.insert(0, props)
+        hm = re.match(r"^(#{1,6})\s+(.*)$", line)
+        p = ET.Element(W + "p")
+        if hm:
+            lvl = len(hm.group(1))
+            sz = "32" if lvl == 1 else "28" if lvl == 2 else "24"
+            _append_rich_runs(ET, p, hm.group(2).strip(), bold_all=True, size=sz)
+        else:
+            _append_rich_runs(ET, p, line)
         body.append(p)
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as out:
-        out.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
-        out.writestr("_rels/.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        out.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+        )
+        out.writestr(
+            "_rels/.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+        )
         out.writestr("word/document.xml", ET.tostring(document, encoding="utf-8", xml_declaration=True))
 
 
@@ -216,24 +247,49 @@ def _render(docx, stage):
     return pdf
 
 
-def _first_page(pdf, stage):
-    png = stage / "synced_manuscript_page1.png"
+def _render_preview_pages(pdf: Path, stage: Path) -> list[Path]:
+    """Render page 1, the page where References/参考文献 starts, and the last page (up to 4 pages)."""
+    pngs: list[Path] = []
     try:
         import fitz
     except ImportError:
-        tool = shutil.which("pdftoppm")
-        if not tool:
-            return None
-        subprocess.run([tool, "-f", "1", "-l", "1", "-singlefile", "-r", "140", "-png", str(pdf),
-                        str(png.with_suffix(""))], capture_output=True, check=True, timeout=25)
-    else:
+        fitz = None
+    if fitz is not None:
         with fitz.open(pdf) as doc:
-            doc[0].get_pixmap(dpi=140, alpha=False).save(png)
-    return png
+            n_pages = len(doc)
+            if n_pages == 0:
+                return []
+            target_pages = {1, n_pages}
+            for idx, page in enumerate(doc, 1):
+                if re.search(r"(?im)^(?:references|bibliography|参考文献|引用文献)\b", page.get_text()):
+                    target_pages.add(idx)
+                    break
+            for pno in sorted(target_pages)[:4]:
+                png = stage / ("synced_manuscript_page1.png" if pno == 1 else f"synced_manuscript_page{pno}.png")
+                doc[pno - 1].get_pixmap(dpi=140, alpha=False).save(png)
+                pngs.append(png)
+        return pngs
+
+    tool = shutil.which("pdftoppm")
+    if not tool:
+        return []
+    png = stage / "synced_manuscript_page1.png"
+    subprocess.run([tool, "-f", "1", "-l", "1", "-singlefile", "-r", "140", "-png", str(pdf), str(png.with_suffix(""))],
+                   capture_output=True, check=True, timeout=25)
+    return [png] if png.is_file() else []
 
 
-def export_docx(source: Path | None, original_text: str, synced_text: str, formatted_bibliography: str,
-                output_dir: Path, *, render: bool = True, word_context=None, apa_records=None) -> tuple[dict, list]:
+def export_docx(
+    source: Path | None,
+    original_text: str,
+    synced_text: str,
+    formatted_bibliography: str,
+    output_dir: Path,
+    *,
+    render: bool = True,
+    word_context=None,
+    apa_records=None,
+) -> tuple[dict, list]:
     """Return existing artifact paths and localized limitations; leave the input untouched."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -244,8 +300,7 @@ def export_docx(source: Path | None, original_text: str, synced_text: str, forma
         if source is not None and Path(source).suffix.lower() == ".docx":
             try:
                 shadow = word_context.get("shadow") if word_context else None
-                if word_context and (word_context["preserve_native"] or
-                                     (shadow and original_text.strip() == synced_text.strip())):
+                if word_context and (word_context["preserve_native"] or (shadow and original_text.strip() == synced_text.strip())):
                     shutil.copyfile(source, docx)
                     issues.append({"code": "word_original_retained", "detail": "Original fields, notes and caches require review in the native editor."})
                 elif shadow:
@@ -258,11 +313,17 @@ def export_docx(source: Path | None, original_text: str, synced_text: str, forma
             except (ImportError, ValueError, KeyError, OSError, zipfile.BadZipFile, SyntaxError) as exc:
                 if word_context and (word_context.get("shadow") or word_context.get("preserve_native")):
                     shutil.copyfile(source, docx)
-                    issues.append({"code": "word_original_retained", "detail": str(exc),
-                                   "review": "Review the synchronized text alongside the native document and its original fields."})
+                    issues.append({
+                        "code": "word_original_retained",
+                        "detail": str(exc),
+                        "review": "Review the synchronized text alongside the native document and its original fields.",
+                    })
                 else:
-                    issues.append({"code": "docx_text_edition", "detail": str(exc),
-                                   "review": "Compare the editable text edition with the input for layout, fields and objects."})
+                    issues.append({
+                        "code": "docx_text_edition",
+                        "detail": str(exc),
+                        "review": "Compare the editable text edition with the input for layout, fields and objects.",
+                    })
                     _clean_docx(synced_text, docx)
         else:
             _clean_docx(synced_text, docx)
@@ -273,21 +334,31 @@ def export_docx(source: Path | None, original_text: str, synced_text: str, forma
                     style_apa_docx(docx, apa_records)
                 except (ImportError, ValueError, KeyError, OSError, SyntaxError, zipfile.BadZipFile) as exc:
                     issues.append({"code": "apa_typography_incomplete", "detail": str(exc)})
-        generated = {"editable_docx": docx}
+        generated: dict[str, Path] = {"editable_docx": docx}
+        pngs: list[Path] = []
         if render:
             try:
                 pdf = _render(docx, stage)
                 generated["preview_pdf"] = pdf
-                png = _first_page(pdf, stage)
-                if png is not None:
-                    generated["preview_png"] = png
+                pngs = _render_preview_pages(pdf, stage)
+                if pngs:
+                    generated["preview_png"] = pngs[0]
             except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError) as exc:
                 issues.append({"code": "docx_preview_incomplete", "detail": str(exc)})
         for key, path in generated.items():
             final = output_dir / path.name
             path.replace(final)
             artifacts[key] = str(final)
-        # Files left by an older revision must not be mistaken for the current rendering.
+        if pngs:
+            saved_pngs = []
+            for p in pngs:
+                final = output_dir / p.name
+                if p.exists():
+                    p.replace(final)
+                if final.is_file():
+                    saved_pngs.append(str(final))
+            if saved_pngs:
+                artifacts["preview_pngs"] = saved_pngs
         for key, name in (("preview_pdf", "synced_manuscript.pdf"), ("preview_png", "synced_manuscript_page1.png")):
             if key not in generated:
                 (output_dir / name).unlink(missing_ok=True)

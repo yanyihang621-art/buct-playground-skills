@@ -1,13 +1,18 @@
 {
-  "_example_notice": "Illustrative excerpt. Run the tutorial for the full generated result and evidence.",
+  "schema_version": "writing-04-references-result/v3",
+  "challenge_id": "product-arena-03-429cc14d",
   "case_id": "tutorial",
-  "status": "completed",
+  "status": "success",
   "style": "ieee",
-  "metrics": {
-    "claim_source_pairs": 1,
-    "reviewed_claim_source_pairs": 1,
-    "in_text_citation_count": 1,
-    "bibliography_count": 1
-  },
-  "editor_note": "Original citation 7 now appears first and is numbered 1. The supplied abstract supports the count."
+  "revised_manuscript": "The tutorial compared three calibration settings [1].\n\n## References\n\n[1] M. Example, “Calibration settings in a tutorial dataset,” Illustrative Methods Notes, 2024. [Online]. Available: https://example.org/tutorial\n",
+  "editor_note": "Original citation 7 now appears first and is numbered 1. The supplied abstract supports the count.",
+  "claim_evidence": [
+    {
+      "line": 1,
+      "occurrence_index": 1,
+      "cite_key": "Tutorial2024",
+      "verdict": "supported",
+      "quote_located": true
+    }
+  ]
 }

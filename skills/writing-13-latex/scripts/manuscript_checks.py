@@ -186,6 +186,9 @@ def check_manuscript(project_dir, main_tex, pdf=None):
             if quote.casefold() not in known:
                 review.append({"field": "rendered_body", "page": page, "quote": quote,
                                "reason": "Rendered marker without an attributable editable source; check template or example"})
+        for todo in re.finditer(r"(?<!\w)(?:TODO|TBD|FIXME)(?::|\b)", body):
+            review.append({"field": "rendered_body", "page": page, "quote": todo.group(),
+                           "reason": "Unresolved TODO/TBD marker visible in rendered PDF."})
     return {"checked_files": files, "rendered_check": rendered, "pdf_read_error": reason,
             "blockers": blockers, "review": review}
 

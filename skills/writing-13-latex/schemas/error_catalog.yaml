@@ -1,42 +1,82 @@
 version: "1.0"
 taxonomy:
+  - category: "wrong_engine"
+    patterns: ["requires either xetex or luatex", "requires either xelatex or lualatex"]
+    severity: "fatal"
+    is_cascade_root: true
+    hint: "Use xelatex or lualatex as required by fontspec/ctex."
   - category: "missing_file_or_cls"
     patterns: ["File `([^']+)' not found", "cannot find `([^']+)'"]
     severity: "fatal"
     is_cascade_root: true
-    hint: "Provide missing .cls/.sty/.tex/figure file or switch to an installed template class."
+    hint: "Provide missing .cls/.sty/.tex/figure file or check build_cwd."
   - category: "missing_package"
-    patterns: ["LaTeX Error: Environment (\\S+) undefined", "Undefined control sequence.*\\\\(?:toprule|midrule|bottomrule|begin\\{align)"]
+    patterns: ["LaTeX Error: Environment (\\S+) undefined"]
     severity: "error"
     is_cascade_root: true
-    hint: "Add required package (e.g., booktabs, amsmath) to preamble."
+    hint: "Add required package (e.g., booktabs, amsmath, tabularx) to preamble."
   - category: "undefined_control_sequence"
     patterns: ["Undefined control sequence"]
     severity: "error"
     is_cascade_root: true
     hint: "Escape literal symbols or import the package defining this macro."
   - category: "math_delimiter_mismatch"
-    patterns: ["Missing \\$ inserted", "Display math should end with \\$\\$"]
+    patterns: ["Missing \\$ inserted", "Display math should end with \\$\\$", "Bad math environment delimiter"]
     severity: "error"
     is_cascade_root: true
-    hint: "Balance $ / $$ / \\(...\\) delimiters or move math symbols inside math mode."
+    hint: "Balance $ / $$ / \\(...\\) delimiters without altering formulas."
   - category: "table_column_mismatch"
     patterns: ["Extra alignment tab has been changed to \\\\cr", "Misplaced \\\\noalign"]
     severity: "error"
     is_cascade_root: true
     hint: "Check tabular column specifier count vs '&' cells per row and unescaped '%' comments."
   - category: "unclosed_environment"
-    patterns: ["\\\\begin\\{(\\S+)\\} on input line \\d+ ended by \\\\end\\{(\\S+)\\}", "Emergency stop"]
+    patterns: ["\\\\begin\\{(\\S+)\\} on input line \\d+ ended by \\\\end\\{(\\S+)\\}"]
     severity: "error"
     is_cascade_root: true
     hint: "Balance \\begin{env} and \\end{env} pairs."
+  - category: "brace_mismatch"
+    patterns: ["Missing \\}", "Extra \\}", "Runaway argument", "File ended while scanning"]
+    severity: "error"
+    is_cascade_root: true
+    hint: "Check matching braces and preceding macro arguments."
+  - category: "package_option_clash"
+    patterns: ["Option clash for package"]
+    severity: "error"
+    is_cascade_root: true
+    hint: "Reconcile class-provided options with explicit \\usepackage options."
+  - category: "unsupported_character"
+    patterns: ["Unicode character"]
+    severity: "error"
+    is_cascade_root: true
+    hint: "Switch to xelatex/lualatex or replace unsupported glyph with TeX macro."
   - category: "font_missing"
     patterns: ["fontspec error:", "Font .* not found", "The font \".*\" cannot be found"]
     severity: "fatal"
     is_cascade_root: true
-    hint: "Switch to a system-installed Unicode font or compile with pdflatex if Latin-only."
+    hint: "Query installed fonts via find.py --fonts and use an available family."
+  - category: "graphic_error"
+    patterns: ["Cannot determine size of graphic", "Division by 0"]
+    severity: "error"
+    is_cascade_root: true
+    hint: "Check image extension, path case, and bounding box."
+  - category: "macro_redefinition"
+    patterns: ["already defined"]
+    severity: "error"
+    is_cascade_root: true
+    hint: "Resolve conflicting macro definitions or package order."
+  - category: "bib_error"
+    patterns: ["I couldn't open", "I found no \\\\bib", "Repeated entry", "ERROR -"]
+    severity: "error"
+    is_cascade_root: true
+    hint: "Verify .bib syntax, filename, and BibTeX/Biber backend."
+  - category: "compilation_stopped"
+    patterns: ["Emergency stop", "Fatal error occurred"]
+    severity: "fatal"
+    is_cascade_root: false
+    hint: "Inspect the earliest preceding source error."
   - category: "undefined_reference_or_citation"
-    patterns: ["Reference `([^']+)' on page \\d+ undefined", "Citation `([^']+)' on page \\d+ undefined", "There were undefined references", "There were undefined citations"]
+    patterns: ["Reference `([^']+)' on page \\d+ undefined", "Citation `([^']+)' on page \\d+ undefined"]
     severity: "warning"
     is_cascade_root: false
     hint: "Run bibtex/biber + extra LaTeX passes, or verify \\label / .bib keys."
@@ -45,3 +85,8 @@ taxonomy:
     severity: "warning"
     is_cascade_root: false
     hint: "Wrap wide tables with tabularx / adjust column widths or allow line breaks."
+  - category: "missing_glyph"
+    patterns: ["Missing character:"]
+    severity: "warning"
+    is_cascade_root: false
+    hint: "Switch to a font covering the missing glyph."

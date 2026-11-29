@@ -1,63 +1,73 @@
 ---
 name: writing-04-references
-description: "Edit citations in an academic manuscript, reconcile multi-format reference libraries, renumber after edits, verify sentence-level evidence, and deliver the editable draft and a reproducible reference audit. Use for citation placement, deduplication, source verification and style conversion."
+description: "Edit and place academic citations at exact claim clauses, reconcile and deduplicate multi-format reference libraries (BibTeX/RIS/EndNote/CNKI/CSL-JSON/bilingual), renumber and convert styles (GB/T 7714 numeric & author-year, APA 7, IEEE, Nature, Vancouver, ACS, Chicago, Harvard, footnote, BibTeX, RIS), verify sentence-level source evidence, and export editable Markdown/LaTeX/DOCX with rendered previews. Triggers: 参考文献, 引用管理, 引文去重, 顺序编码, GB/T 7714, APA, BibTeX, citation management, reference deduplication."
 ---
 
-# 参考文献与引用管理
+# 参考文献与引用管理（writing-04-references）
 
-你是本案例的引文编辑。阅读任务约束、稿件、文献库和可用原文。交付一份作者能继续编辑的稿件、一份与正文同步的文献表，以及能从每处改动追溯到材料的证据。使用案例指定的语言、期刊体例和文件名。以下流程由运行当前案例的 Agent 执行。
+目标：**用 ≤ 18 次工具调用**完成文献库去重、精确论断级插引/调序、格式转换、逐句来源核验与可编辑产物交付。脚本负责多格式解析、双栏 PDF 阅读、无破坏同步、7 项确定性校验与契约打包；**引文位置判断、跨语种合并裁决、语义支持度审核与缺失材料说明由你亲自完成**。
 
-## 1. 建立初稿与证据索引
+## Workflow
 
-读 `/input/case.json`、任务说明和材料清单。记录目标样式、必须产物和 `output_contract` 的字段及类型。第一遍生成取证材料，后续只在最终稿上运行 Word 渲染、TeX 编译和所需的 DOI 核验。
+1. **解析材料、去重并生成早落盘骨架**（第 1 步即写保底 `/app/output/result.json`）
+   ```bash
+   export PYTHONDONTWRITEBYTECODE=1
+   S="${SKILL_DIR:-/skills/weekly-skill}"
+   [ -f "$S/scripts/prepare.py" ] || S=/app/submission
+   python3 "$S/scripts/prepare.py" --input /input --case /input/case.json --work /app/work/w04 --out /app/output
+   ```
+   - **必读完整上下文**：通读 `/app/work/w04/case_brief.md`（未截断 `task.md`、目标引用体例、完整 `output_contract` 树、自动去重与待确认对、未解析旧号、漏引高风险论断）以及 `/app/work/w04/library_summary.md`、`/app/work/w04/answer_template.json`。
+   - 若自动选错主稿或文献库，重跑 `prepare.py --manuscript <相对路径> --bib <文件...>`。
 
-```sh
-SKILL_DIR=/skills/weekly-skill
-[ -f "$SKILL_DIR/scripts/build_reference_result.py" ] || SKILL_DIR=/app/submission
-python3 "$SKILL_DIR/scripts/build_reference_result.py" --draft --input-dir /input --case /input/case.json --work-dir /app/work --output-dir /app/work/reference_draft
-```
+2. **按需检索文献、漏引论断与原文证据**
+   - 直接阅读 `/app/work/w04/manuscript_draft.md` 与 `/app/work/w04/evidence_reader/*.md`，或使用 `find.py`：
+     ```bash
+     python3 "$S/scripts/find.py" --work /app/work/w04 --bib "keyword"
+     python3 "$S/scripts/find.py" --work /app/work/w04 --claims
+     python3 "$S/scripts/find.py" --work /app/work/w04 --evidence "keyword"
+     python3 "$S/scripts/find.py" --work /app/work/w04 --render-page paper.pdf 2 --out-png /app/work/w04/p2.png
+     ```
 
-打开初稿目录的 `result.json`、`evidence/citation_map.json` 和 `evidence/qa_report.json`。先解决会阻断同步的原编号、稿件选择或条目冲突，再查看改稿后的论断。若保留了旧编号，`evidence/retained_citations.json` 仍列出能够查到来源的每个位置，结合未解析项核对原表。支持性文件的页码、段落和正文在 `/app/work/references/evidence_passages.json`。两份稿件角色不清时依据任务说明在 review 中指定 `manuscript_file` 与 `bib_files`。对漏读的材料可用相应的 Office/PDF/OCR 工具读取并记录位置。
+3. **在可编辑草稿直接改稿并记录审阅决策**
+   - **直接编辑 `/app/work/w04/manuscript_draft.md`**（或保留旧编号并只用 `review.json` 映射）：
+     - **挂得对**：把 `[@cite_key]` 或 `\cite{key}` 紧贴需要支撑的**具体论断分句**（勿堆在整段末尾），处理一句多引 `[@k1; @k2]` 与图表注引用，剔除错引与无中生有引用，保留正文科学数字、单位、比较方向与限定词。
+     - **编得顺**：插入、删除或重排段落后无需手动改号，`finalize.py` 自动按首次出现顺序（或著者—出版年字母序）重排并压缩连续区间（如 `[1–3]`），同时保持非引用方括号（如 `[0, 1]`、`arr[2]`、`[2024]`）不被误伤。
+     - **收得净**：预印本与正式版自动归并并优先保留正式版；若遇到中英文同名文献、元数据字段缺失或可疑同作同年文献，在 `/app/work/w04/review.json` 的 `dedup_overrides`（`manual_merges` / `manual_splits` / `metadata_patches`）给出可解释依据（严禁编造 DOI/页码）。
+   - **撰写 `/app/work/w04/review.json`**（格式见 `review_template.json`）：
+     - 指定 `style`（支持 `gbt7714`、`gbt7714_ay`、`apa7`、`ieee`、`nature`、`vancouver`、`acs`、`chicago`、`harvard`、`footnote`、`bibtex`、`ris`）、`original_number_map`（如存在未自动映射的旧号）、`claim_reviews`（每条含 `cite_key`、`claim_quote`、`verdict`: `supported|partial|mismatch|insufficient`、`source_field`: `abstract|title|evidence_file`、`source_quote` 及 `reason`）、`claim_resolutions`（处理外部定量漏引或标注 `own_result`/`shared_citation`/`insufficient_evidence`）、`uncertainties`、`output_names` 与 `contract_values`。
+     - 若 `output_contract` 有专属自定义字段，也可直接写入 `/app/work/w04/answer.json`。
 
-## 2. 逐条编辑和判断
+4. **确定性核验、导出与契约打包**（最多修复 2 轮）
+   ```bash
+   python3 "$S/scripts/finalize.py" --case /input/case.json --work /app/work/w04 --out /app/output
+   ```
+   - 如任务要求 Word 或可视化预览，追加 `--docx`；如题面要求联网核验 DOI 且环境允许，追加 `--verify-doi-online`。
+   - 优先清零 `must_fix`（未解析标记、编号断档、双向同步失败、伪造/冲突 DOI、原文数值矛盾、`mismatch` 错引、契约缺失/类型错误）。非阻断 `warnings` 与诚实 `uncertainties` 不会把完整结果强行降级为 `partial`。
 
-先打开 `evidence/claim_coverage.json`，对照全文处理未插引的论断。每个分句给出行列坐标、实际覆盖它的引文、相邻子句的引文，以及可回查的候选原句。读 `source_candidates[].checks_for_reader` 中的同单位数值差异和方向提示，核准比较条件后才决定改稿。对作者自身方法或本研究结果，优先核对随稿材料，避免误引外部工作。
+5. **最终自查**
+   - 检查 `/app/output/result.json`（含 `case_id`、契约字段、真实 `status`）、同步后稿件与文献表、`evidence/field_provenance.json`、`evidence/dedup_report.json` 及 DOCX/PNG 预览页。
 
-优先核对含方向、单位、数量或适用范围的论断。能定位到原文摘录时，比较同一指标在相同条件下的取值，处理草稿和证据之间的实质差异。已给出的摘要中若用不同群体、绝对量或相对变化，按真实限定报告。遇到冲突应改定性陈述、修正引文或将结论转入待核结果。核对 `evidence/final_claim_audit.json` 中仍待处理的条目。
+## Validation Checklist
 
-Word 存在 Zotero、EndNote 或原生文献域时，读取 `evidence/word_citation_audit.json`，核对域指令、缓存、脚注和尾注各自定位。可安全映射的域转为稳定、可编辑的引文文本，动态域原稿另保存在 `evidence/`。若要求继续使用文献管理器刷新，明确哪些域仍需在原稿中核对。多文件 TeX 读取 `evidence/tex_project_report.json`，检查子章节、图注、附录的源路径、编译后的书目键和未解析数。检查原文页码定位及叙述式作者引文在改后仍然存在。
+1. **Numbering Continuity**：顺序制编号从 `1..N` 严格连续无断档，区间压缩符合体例。
+2. **Bidirectional Sync**：正文全部引文键与文末文献表集合严格一一对应，零悬空键、零未引用冗余条目。
+3. **Dedup & Field Provenance**：重复记录按可解释判据归并，正式版优先于预印本，每个字段保留原始文件或显式补丁来源。
+4. **Metadata & DOI Validity**：必填题名/作者完整，拒绝 `10.0000/...` 等占位 DOI；缺失字段诚实记录而不编造。
+5. **Claim-Reference Alignment**：论断与引用摘要/全文原句对齐，无同条件数值矛盾或极性反转。
+6. **Zero Unresolved Placeholders**：成品无残留 `[@...]`、`[CITE:...]`、`TODO`、`??` 等未解析标记。
+7. **Contract & Artifact Integrity**：完全符合 `output_contract`（含封闭 schema `additionalProperties: false` 与自定义 `status` 枚举），所有声明产物路径真实非空。
 
-- 在每段找出需引证的数字、机制、比较、结论与方法归属。对引用位置错误、段末混引、连续几句共用一引或遗漏的论断，逐句查到对应文献。查明材料支持的群体、条件、指标、方向和强度。需要插引时用唯一短语紧贴相应论断。来源不足时保留待确认项，说明具体缺哪份证据。
-- 从显式编号、正文旧书目条目、DOI 或题名和作者组合定位旧序号。引文库导入顺序不能证明旧号。逐条核实同一引文键的不同来源、双语题名、预印本与正式版。保留不同 DOI、勘误、会议扩展版等差异及依据。按首次引用排序，核对多引、图表注、附录和文末条目。核对易混淆的同作者同年份文献及 APA 后缀。
-- 逐项读 `qa_report.claim_evidence`。词语重合只能帮助找资料。对每条「论断—来源」写结论和理由。用 `supported` 表示证据确实覆盖该句陈述，用 `partial` 标出适用边界，用 `mismatch` 指明矛盾，用 `insufficient` 列明材料缺口。仅有题名时通常只能证明主题，具体数据或因果结论需要更直接的材料。
-- 修复错引时记录原句、改句或改号、来源和原因。未提供合适文献时给出作者可操作的问题。如题面要求在线 DOI 核验且允许联网，使用 `--verify-doi-online`，并读结果内的元数据比对和未查询项。无网时保留本地来源级别。
+## Failure Modes
 
-把编辑决定写入 `/app/work/reference_review.json`。可先提交插引和改句、重跑拿到新的行号，再填逐条语义审阅。review 的可选字段如下：
+| 现象 | 处置动作 |
+|---|---|
+| 旧编号 `[7]` 无法从文末表自动匹配 | 在 `review.json` 的 `original_number_map` 中显式给出 `"7": "cite_key"`，或在 `manuscript_draft.md` 直接替换为 `[@cite_key]` |
+| `[0, 1]` 或 `arr[2]` 被误当引文 | 已内置非引文过滤；特殊情况在 `review.json` 的 `non_citations` 登记行号与上下文保护 |
+| 中英文双语对照文献未自动合并 | 检查 `library_summary.md` 的 `bilingual_candidate`，在 `review.json` `dedup_overrides.manual_merges` 确认合并 |
+| Word 含 Zotero/EndNote 动态域或脚注 | 查看 `evidence/word_citation_audit.json`，保留 `original_with_live_fields.docx`，无法无损映射时在 `uncertainties` 注明需在原软件刷新 |
+| PDF 为双栏或扫描件导致漏读 | `prepare.py` 已启用双栏阅读序解析；局部模糊页用 `find.py --render-page` 渲染查看 |
+| 封闭 `output_contract` 报 extra/type 错误 | 检查 `answer_template.json` 与 `case_brief.md` 契约树，在 `answer.json` 补齐精确键名和类型 |
 
-| 字段 | 内容 |
-| --- | --- |
-| `style`, `manuscript_file`, `bib_files` | 依据任务选择目标样式、相对输入路径或文件列表 |
-| `original_number_map` | 旧号到确定的 cite_key 的对象。用原表、记录标签或材料中的映射核实 |
-| `insert_claims` | 数组。每项给出实际稿件中唯一的 `target_phrase`、`cite_keys`，需要时可加 `line`。用 `replace_marker: true` 精确替换旧引文标记 |
-| `text_edits` | 对内容或引用位置需调整时，给出唯一的 `before`、`after`、`reason` 和 `source`。用现有术语，保存原有数字、方向与限定条件 |
-| `non_citations` | 数学区间等形似引文时，给出 `line`、`marker`、原句连续子串 `context` 和 `reason` |
-| `semantic_reviews` | 每个来源各一行，含 `line`、`occurrence_index`（从 1 起）、`cite_key`、`claim_quote`、`verdict` 和 `reason`。有直接证据时填 `source_field` 与逐字 `source_quote` |
-| `source_field` | `abstract` 或 `title` 对应规范库字段。用全文时填 `evidence_file`，另给输入根下的相对 `source_file`，PDF 还需给从 1 起的 `page`。核对文献身份及原句 |
-| `claim_resolutions` | 对漏引候选逐项写 `claim_id`（分句 ID）、逐字 `claim_quote`、`decision`、`reason`。`own_result` 附独立输入材料的 `source_file`、`source_quote` 及必要时 `page`。`shared_citation` 附临近且已核验的 `occurrence_index`、`cite_key`、`source_quote`。`not_required` 仅适用于低优先级并需理由。用 `insufficient_evidence` 明确保留待核事项 |
-| `contract_values` | 根据案例专属字段的定义及类型写真实内容。输出文件路径须指向已经生成的产物 |
-| `output_names` | 案例指定文件名时，用产物键映射到输出目录内的相对文件名，例如将 `editable_docx` 映射为 `final/revised.docx` |
-| `docx`, `uncertainties` | 案例指定 Word 时用 `true`；需人工确认的条目给出位置、问题和需要的材料 |
+## Budget Guardrail
 
-## 3. 复核并交付
-
-```sh
-SKILL_DIR=/skills/weekly-skill
-[ -f "$SKILL_DIR/scripts/build_reference_result.py" ] || SKILL_DIR=/app/submission
-python3 "$SKILL_DIR/scripts/build_reference_result.py" --input-dir /input --work-dir /app/work --output-dir /app/output --review /app/work/reference_review.json
-```
-
-打开最终稿件，核对段落、图表、脚注、附录和可编辑样式。核验 TeX 工程的真实编译与引用报告。若期刊自定样式或特殊 Word 域超出脚本支持，在成品中完成所需编辑并更新证据。APA 交付检查期刊名、卷号斜体、期号正体和 Word 悬挂缩进。打开实际 PDF 预览核对正文、书目和分页。
-
-最后逐项比对案例契约。检查文中每处引文、每条文献、`case_id`、真实产物路径、来源定位、已审覆盖、未决问题和运行状态。对仍无法确定的条目保留具体限制。所有正式运行材料都写在 `/app/output`，正式案例与测评分由平台提供。最小调用和可复现示例见 `README.md`。
-
-当案例以 `additionalProperties: false` 限定字段时，`result.json` 按字段集合交付，扩展审计在 `evidence/contract_audit.json`。使用 `evidence/artifact_manifest.json` 的相对路径逐一打开交付文件。
+- 单案例预算 **900 秒 / 64 次模型请求**：若工具调用接近 40 次或耗时超 600 秒，立即运行 `finalize.py` 交付当前已核验稿件与诚实 `partial` 报告，禁止超预算空手退出。

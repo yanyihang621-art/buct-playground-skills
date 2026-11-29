@@ -7,12 +7,13 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from format_references import style_id
 from parse_bib_sources import make_raw_library, parse_json_records, parse_text_source, read_source_text
-
 
 DOCUMENTS = {".md", ".markdown", ".txt", ".tex", ".docx", ".pdf"}
 EXPORTS = {".bib", ".ris", ".enw"}
@@ -46,7 +47,38 @@ def read_docx_paragraphs(path: Path) -> list[str]:
     return lines
 
 
-def _pdf_pages(path: Path) -> list[str]:
+def _pdf_pages(path: Path, *, parse_out_dir: Path | None = None, ocr_mode: str = "off") -> tuple[list[str], dict | None]:
+    """Extract PDF pages in true column-reading order via parse_pdf, with fallback."""
+    try:
+        from parse_pdf import run_parse_pipeline
+        if parse_out_dir is not None:
+            parse_out_dir.mkdir(parents=True, exist_ok=True)
+            doc_data = run_parse_pipeline(path, parse_out_dir, ocr_mode=ocr_mode, save_crops=False)
+        else:
+            with tempfile.TemporaryDirectory(prefix="w04-pdf-") as tmp:
+                doc_data = run_parse_pipeline(path, Path(tmp), ocr_mode=ocr_mode, save_crops=False)
+        if doc_data.get("status") != "refused" and doc_data.get("blocks"):
+            by_page: dict[int, list[str]] = {}
+            tables_by_id = {t["table_id"]: t for t in doc_data.get("tables", [])}
+            for blk in doc_data.get("blocks", []):
+                role = blk.get("role", "body")
+                if role in ("figure_text", "publication_notice"):
+                    continue
+                pno = int(blk.get("page") or 1)
+                if role == "table_ref":
+                    tab = tables_by_id.get(blk.get("table_id"))
+                    txt = (tab.get("markdown") or tab.get("caption") or "") if tab else blk.get("text", "")
+                else:
+                    txt = blk.get("structured_text") or blk.get("text") or ""
+                if txt.strip():
+                    by_page.setdefault(pno, []).append(txt.strip())
+            page_count = max([doc_data.get("diagnostics", {}).get("page_count", 0), *by_page.keys(), 0])
+            pages = ["\n".join(by_page.get(p, [])) for p in range(1, page_count + 1)]
+            if any(p.strip() for p in pages):
+                return pages, doc_data
+    except Exception:
+        pass
+
     try:
         import fitz
     except ImportError:
@@ -55,28 +87,66 @@ def _pdf_pages(path: Path) -> list[str]:
         with fitz.open(path) as document:
             if document.needs_pass:
                 raise ValueError("encrypted_pdf")
-            return [page.get_text("text", sort=True) for page in document]
+            return [page.get_text("text") for page in document], None
     command = shutil.which("pdftotext")
     if command:
-        run = subprocess.run([command, "-layout", "-enc", "UTF-8", str(path), "-"],
-                             capture_output=True, timeout=60, check=True)
-        return run.stdout.decode("utf-8").rstrip("\f").split("\f")
+        run = subprocess.run([command, "-layout", "-enc", "UTF-8", str(path), "-"], capture_output=True, timeout=60, check=True)
+        return run.stdout.decode("utf-8").rstrip("\f").split("\f"), None
     try:
         from pypdf import PdfReader
     except ImportError as exc:
         raise ValueError("PDF extraction requires PyMuPDF, pdftotext or pypdf") from exc
-    return [page.extract_text() or "" for page in PdfReader(path).pages]
+    return [page.extract_text() or "" for page in PdfReader(path).pages], None
 
 
-def _document_text(path: Path) -> tuple[str, list[dict]]:
+def _document_text(path: Path, *, parse_work_dir: Path | None = None, ocr_mode: str = "off") -> tuple[str, list[dict]]:
     if path.suffix.lower() == ".docx":
         paragraphs = read_docx_paragraphs(path)
         return "\n".join(paragraphs), [{"paragraph": n, "text": p} for n, p in enumerate(paragraphs, 1) if p.strip()]
     if path.suffix.lower() == ".pdf":
-        pages = _pdf_pages(path)
+        sub = (parse_work_dir / re.sub(r"[^A-Za-z0-9_.-]", "_", path.stem)) if parse_work_dir else None
+        pages, doc_data = _pdf_pages(path, parse_out_dir=sub, ocr_mode=ocr_mode)
+        if doc_data and doc_data.get("blocks"):
+            locs = []
+            for blk in doc_data["blocks"]:
+                if blk.get("role") in ("figure_text", "publication_notice"):
+                    continue
+                txt = blk.get("structured_text") or blk.get("text") or ""
+                if txt.strip():
+                    locs.append({"page": blk["page"], "anchor": blk["block_id"], "text": txt})
+            if locs:
+                return "\n".join(pages), locs
         return "\n".join(pages), [{"page": n, "text": page} for n, page in enumerate(pages, 1)]
     text = read_source_text(path)
     return text, [{"line": n, "text": line} for n, line in enumerate(text.splitlines(), 1) if line.strip()]
+
+
+def detect_target_style(case_data: dict, task_md_text: str = "") -> str:
+    for key in ("style", "citation_style", "target_style", "reference_style"):
+        if case_data.get(key):
+            resolved = style_id(case_data[key])
+            if resolved:
+                return resolved
+    blob = " ".join([
+        str(case_data.get("instructions") or ""),
+        str(case_data.get("requirements") or ""),
+        task_md_text[:1500],
+    ])
+    for pattern, sid in (
+        (r"GB/T\s*7714.{0,12}(?:著者|author)", "gbt7714_ay"),
+        (r"GB/T\s*7714|顺序编码制", "gbt7714"),
+        (r"\bAPA\s*7|APA\s*第?\s*7\s*版", "apa7"),
+        (r"\bIEEE\b", "ieee"),
+        (r"\bNature\b", "nature"),
+        (r"\bVancouver\b|温哥华", "vancouver"),
+        (r"\bACS\b", "acs"),
+        (r"\bChicago\b|芝加哥", "chicago"),
+        (r"\bHarvard\b|哈佛", "harvard"),
+        (r"\bBibTeX\b", "bibtex"),
+    ):
+        if re.search(pattern, blob, re.I):
+            return sid
+    return "gbt7714"
 
 
 def _pointers(obj, pointer=""):
@@ -183,7 +253,14 @@ def _input_files(root: Path) -> list[Path]:
     return files
 
 
-def ingest_materials(input_dir: Path, case_data: dict, *, case_path: Path | None = None) -> dict:
+def ingest_materials(
+    input_dir: Path,
+    case_data: dict,
+    *,
+    case_path: Path | None = None,
+    parse_work_dir: Path | None = None,
+    ocr_mode: str = "off",
+) -> dict:
     root = Path(input_dir).resolve()
     case_file = Path(case_path).resolve() if case_path else root / "case.json"
     case_source = case_file.relative_to(root).as_posix() if case_file.is_relative_to(root) else case_file.name
@@ -200,7 +277,7 @@ def ingest_materials(input_dir: Path, case_data: dict, *, case_path: Path | None
 
     def read_document(path):
         if path not in doc_cache:
-            doc_cache[path] = _document_text(path)
+            doc_cache[path] = _document_text(path, parse_work_dir=parse_work_dir, ocr_mode=ocr_mode)
         return doc_cache[path]
 
     def note_error(source, exc):
@@ -273,10 +350,9 @@ def ingest_materials(input_dir: Path, case_data: dict, *, case_path: Path | None
                     any(k in obj for k in ("records", "items", "entries", "title", "message"))
                     or LIBRARY.search(p.stem)
                 )
-                if looks_like_export:
-                    if parse_json_records(obj, source_name(p)):
-                        bib_paths.append(p)
-                        continue
+                if looks_like_export and parse_json_records(obj, source_name(p)):
+                    bib_paths.append(p)
+                    continue
                 for role, ptr, value in _pointers(obj):
                     declared(role, ptr, value, source_name(p))
             except (OSError, ValueError) as exc:
@@ -296,16 +372,20 @@ def ingest_materials(input_dir: Path, case_data: dict, *, case_path: Path | None
             except (ValueError, OSError) as exc:
                 note_error(source_name(p), exc)
     if ms_source is None and not any(role == "manuscript" for role, _, _ in missing_declarations):
-        candidates = sorted((p for p in material_files if p not in bib_paths and p.suffix.lower() in DOCUMENTS and not INSTRUCTION.search(p.stem)),
-                            key=lambda p: (-_candidate_score(p, root), str(p)))
+        candidates = sorted(
+            (p for p in material_files if p not in bib_paths and p.suffix.lower() in DOCUMENTS and not INSTRUCTION.search(p.stem)),
+            key=lambda p: (-_candidate_score(p, root), str(p)),
+        )
         if candidates:
             best_score = _candidate_score(candidates[0], root)
             best = [p for p in candidates if _candidate_score(p, root) == best_score]
             if len(best) == 1 and best_score >= -1:
                 ms_path, ms_source = best[0], source_name(best[0])
-                selection.update(basis="file_role_inference", source=ms_source, candidates=[
-                    {"source_file": source_name(p), "score": _candidate_score(p, root)} for p in candidates
-                ])
+                selection.update(
+                    basis="file_role_inference",
+                    source=ms_source,
+                    candidates=[{"source_file": source_name(p), "score": _candidate_score(p, root)} for p in candidates],
+                )
             else:
                 uncertainties.append({"code": "ambiguous_manuscript", "candidates": [source_name(p) for p in candidates]})
 
@@ -345,7 +425,7 @@ def ingest_materials(input_dir: Path, case_data: dict, *, case_path: Path | None
             records.extend(recs)
         except Exception as exc:
             note_error(name, exc)
-    # Numbered lists inside the actual manuscript are primary evidence of legacy numbering.
+
     if ms_text and (match := REF_HEADING.search(ms_text)):
         after = ms_text[match.end():]
         tail = re.search(r"(?im)^[ \t]*(?:#{1,6}\s*)?(?:Appendix\b|附录|Acknowledg(?:e)?ments\b|致谢).*?$", after)
@@ -372,8 +452,11 @@ def ingest_materials(input_dir: Path, case_data: dict, *, case_path: Path | None
         titles = {str(entry["title"]).strip().casefold() for entry in effective if entry["title"]}
         dois = {str(entry["doi"]).casefold() for entry in effective if entry["doi"]}
         if len(dois) > 1 or len(titles) > 1 and not (len(dois) == 1 and all(entry["doi"] for entry in effective)):
-            uncertainties.append({"code": "conflicting_original_number", "number": label,
-                                  "candidates": [entry["source_provenance"][0] for entry in effective]})
+            uncertainties.append({
+                "code": "conflicting_original_number",
+                "number": label,
+                "candidates": [entry["source_provenance"][0] for entry in effective],
+            })
     for p in material_files:
         name = source_name(p)
         role = "manuscript" if p == ms_path else "bibliography" if p in bib_paths else "other"
@@ -387,7 +470,14 @@ def ingest_materials(input_dir: Path, case_data: dict, *, case_path: Path | None
             except Exception as exc:
                 note_error(name, exc)
         inventory.append({"source_file": name, "role": role, "bytes": p.stat().st_size})
-    return {"manuscript_path": ms_path, "manuscript_text": ms_text, "manuscript_source": ms_source,
-            "is_latex": (ms_path is not None and ms_path.suffix.lower() == ".tex") or "\\begin{document}" in ms_text,
-            "raw_library": make_raw_library(records, sources, errors), "uncertainties": uncertainties,
-            "material_inventory": inventory, "manuscript_selection": selection, "evidence_passages": passages}
+    return {
+        "manuscript_path": ms_path,
+        "manuscript_text": ms_text,
+        "manuscript_source": ms_source,
+        "is_latex": (ms_path is not None and ms_path.suffix.lower() == ".tex") or "\\begin{document}" in ms_text,
+        "raw_library": make_raw_library(records, sources, errors),
+        "uncertainties": uncertainties,
+        "material_inventory": inventory,
+        "manuscript_selection": selection,
+        "evidence_passages": passages,
+    }

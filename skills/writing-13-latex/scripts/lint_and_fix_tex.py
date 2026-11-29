@@ -28,10 +28,18 @@ PACKAGES = re.compile(r"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\]\s*)?\{([
 RULES = {
     "booktabs": re.compile(r"\\(?:toprule|midrule|bottomrule|cmidrule|addlinespace)\b"),
     "amsmath": re.compile(r"\\(?:eqref|dfrac|tfrac|numberwithin)\b|\\begin\s*\{(?:align(?:at)?|gather|multline|split|aligned|cases|[bpvBV]?matrix)\*?\}"),
+    "amssymb": re.compile(r"\\(?:mathbb|mathcal|mathfrak|leqslant|geqslant|lesssim|gtrsim|therefore|because|square|blacksquare)\b"),
     "graphicx": re.compile(r"\\includegraphics\b"),
     "multirow": re.compile(r"\\multirow\b"),
     "tabularx": re.compile(r"\\begin\s*\{tabularx\}"),
     "longtable": re.compile(r"\\begin\s*\{longtable\}"),
+    "siunitx": re.compile(r"\\(?:SI|si|num|sisetup)\b"),
+    "xcolor": re.compile(r"\\(?:textcolor|colorbox|definecolor)\b"),
+    "subcaption": re.compile(r"\\begin\s*\{subfigure\}|\\subcaption\b"),
+    "threeparttable": re.compile(r"\\begin\s*\{threeparttable\}"),
+    "pdflscape": re.compile(r"\\begin\s*\{landscape\}"),
+    "bm": re.compile(r"\\bm\b"),
+    "makecell": re.compile(r"\\(?:makecell|thead)\b"),
 }
 CITE = re.compile(r"\\(?:[Cc]ite[tp]|[Cc]ite|[Pp]arencite|[Tt]extcite|[Aa]utocite|nocite|footcite|citeauthor|citeyear)\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^{}]+)\}")
 REF = re.compile(r"\\(?:ref|eqref|pageref|[Cc]ref|autoref|nameref)\*?\s*\{([^{}]+)\}")
@@ -319,6 +327,12 @@ def package_edits(main, sources, issues):
     hyp = re.search(r"(?m)^[ \t]*\\usepackage\s*(?:\[[^\]]*\]\s*)?\{[^{}]*\bhyperref\b[^{}]*\}", main.code[:insert])
     if hyp:
         insert = hyp.start()
+        exempt_after = {"cleveref", "bookmark", "glossaries", "glossaries-extra", "hypcap", "algorithm", "algorithmic", "orcidlink", "tabularx"}
+        for pm in PACKAGES.finditer(main.code[hyp.end():start.start()]):
+            for pkg in (x.strip() for x in pm.group(1).split(",")):
+                if pkg and pkg not in exempt_after:
+                    issues.append(main.issue(hyp.end() + pm.start(), "hyperref_load_order",
+                                             f"Package {pkg!r} is loaded after hyperref; move it before hyperref unless documented as exempt."))
     newline = "\r\n" if "\r\n" in main.text else "\n"
     for package, uses in RULES.items():
         if package in loaded:

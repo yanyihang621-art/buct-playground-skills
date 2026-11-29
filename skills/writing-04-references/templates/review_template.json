@@ -1,0 +1,23 @@
+{
+  "style": "gbt7714",
+  "dedup_overrides": {
+    "manual_merges": [],
+    "manual_splits": [],
+    "metadata_patches": {}
+  },
+  "original_number_map": {},
+  "claim_reviews": [
+    {
+      "cite_key": "example_key",
+      "claim_quote": "short verbatim substring from the cited sentence",
+      "verdict": "supported",
+      "source_field": "abstract",
+      "source_quote": "verbatim supporting substring from title, abstract, or evidence_file",
+      "reason": "Specific justification connecting claim quantity/direction/scope to source."
+    }
+  ],
+  "claim_resolutions": [],
+  "uncertainties": [],
+  "output_names": {},
+  "contract_values": {}
+}

@@ -130,7 +130,7 @@ def _evidence_files(fls, work):
 
 def compile_latex_project(project_dir: Path, main_tex: str, *, engine: str = "pdflatex",
                           bib_tool: str | None = None, previews_dir: Path | None = None, timeout_s: int = 60,
-                          build_cwd_hint: str | Path | None = None) -> dict:
+                          build_cwd_hint: str | Path | None = None, verify_clean_repro: bool = False) -> dict:
     root = project_dir.resolve()
     source = (root / main_tex).resolve()
     relative = source.relative_to(root) if source.is_relative_to(root) else None
@@ -215,8 +215,13 @@ def compile_latex_project(project_dir: Path, main_tex: str, *, engine: str = "pd
 
         tex_ok = run(tex_cmd)
         missing_bib = bib_tool and not bib["available"]
+        if not bib_tool and (work / (stem + ".bcf")).is_file():
+            bib_tool = "biber"
+            bib = probe_tool_version("biber")
+            missing_bib = not bib["available"]
         bib_ok = not missing_bib
-        if tex_ok and bib_tool and bib_ok:
+        has_bib_aux = (work / (stem + ".bcf")).is_file() or (work / (stem + ".aux")).is_file()
+        if bib_tool and bib_ok and (tex_ok or has_bib_aux):
             bib_ok = run([bib_tool, "./" + stem])
         # BibTeX/Biber output needs to be read by TeX before it can update the citation labels.
         required = 2 if bib_tool and bib_ok else 0
@@ -299,6 +304,35 @@ def compile_latex_project(project_dir: Path, main_tex: str, *, engine: str = "pd
         move += "cd -- " + shlex.quote(relative_cwd) + "\n"
     write_text_lf(repro, '#!/usr/bin/env bash\nset -euo pipefail\n' + move + "\n".join(commands) + "\n")
     manifest.update(repro_command=" && ".join(commands), repro_script=str(repro), build_cwd=project["build_cwd"])
+    if verify_clean_repro and manifest.get("status") == "completed" and passes:
+        repro_ok = False
+        repro_pages = 0
+        repro_err = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="skill-tex-repro-") as rtmp:
+                rtree = Path(rtmp).resolve() / "src"
+                shutil.copytree(root, rtree, ignore=ignore)
+                rwork = rtree / project["build_cwd"]
+                rdead = time.monotonic() + min(120, 2 * max(1, timeout_s))
+                all_ok = True
+                for p in passes:
+                    rem = max(5, int(rdead - time.monotonic()))
+                    out = run_cmd(p["argv"], rwork, timeout_s=min(timeout_s, rem))
+                    if out["returncode"] != 0:
+                        all_ok = False
+                        repro_err = f"{p['tool']} exited {out['returncode']}"
+                        break
+                rpdf = rwork / (stem + ".pdf")
+                if all_ok and rpdf.is_file() and rpdf.stat().st_size:
+                    raudit = _audit_pdf(rpdf, None, ())
+                    repro_pages = raudit["page_count"]
+                    repro_ok = (raudit["pdf_nonempty"] and not raudit["rendered_unresolved_markers"]
+                                and repro_pages == manifest["page_count"])
+                elif all_ok:
+                    repro_err = "repro PDF missing"
+        except Exception as exc:
+            repro_err = str(exc)
+        manifest["repro_verified"] = {"passed": repro_ok, "page_count": repro_pages, "error": repro_err}
     return result
 
 

@@ -1,52 +1,78 @@
 ---
 name: writing-13-latex
-description: "依据真实科研材料撰写或修订可编辑 LaTeX 稿件、迁移指定模板、定位编译根因并验证公式、表格和引文。Use for source-grounded LaTeX authoring, journal-template migration, build repair and reproducible delivery."
+description: "Author or revise editable LaTeX manuscripts from scientific materials, migrate drafts into journal/conference templates, diagnose multi-file TeX/BibTeX/Biber root-cause build errors, fix wide tables and math delimiters, verify source-to-PDF row/value grounding, and deliver reproducible source projects with rendered previews. Triggers: LaTeX, 编译错误, 期刊模板, 数学公式, 三线表, BibTeX, Biber, XeLaTeX, reproducible build."
 ---
 
-# LaTeX 写作与编译
+# LaTeX 写作与可复现编译（writing-13-latex）
 
-交付读者能继续编辑、按记录重新编译的稿件。每个案例的具体写作任务、目标语言、模板和交付字段由该案例决定。编译成功只能回答工程能否构建，稿件是否完成还要逐项核对任务和原始材料。
+目标：**用 ≤ 18 次工具调用**完成工程诊断、源码撰写/模板迁移/根因修复、多遍编译收敛、科学数值与版面核验及可复现交付。脚本负责材料解析、系统字体/宏包探测、日志堆栈追踪、安全隔离编译、视觉裁切审计与契约打包；**科学改写、模板适配、公式表格重构与证据报告由你亲自完成**。
 
-## 读取案例并建立工作副本
+## Workflow
 
-先读 `/input/case.json`、随附 `task.md` 和实际材料，找出本次要改写的段落、须保真的数字和公式、指定模板与引擎、所有 `output_contract` 字段和文件名。把任务里的动词转成可检查的交付项，比如“按指定模板排为双栏，并在正文引用实验表”。在任意工作目录可这样定位工具：
+1. **解析材料、探测环境、初编基线并写早落盘骨架**（第 1 步即写保底 `/app/output/result.json`）
+   ```bash
+   export PYTHONDONTWRITEBYTECODE=1
+   S="${SKILL_DIR:-/skills/weekly-skill}"
+   [ -f "$S/scripts/prepare.py" ] || S=/app/submission
+   python3 "$S/scripts/prepare.py" --input /input --case /input/case.json --work /app/work/w13 --out /app/output
+   ```
+   - **必读完整上下文**：通读 `/app/work/w13/case_brief.md`（未截断 `task.md`、精确 `output_contract` 树与指定文件名、工程入口与 `build_cwd`、系统可用字体/缺失宏包、基线编译根因、材料阅读稿路径）及 `/app/work/w13/answer_template.json`。
+   - 原稿快照保存在 `/app/work/w13/baseline/`；**所有源码编辑只在 `/app/work/w13/project/` 进行**。再次运行 `prepare.py`（不加 `--reset`）会保留已改源码。
 
-```sh
-SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
-[ -f "$SKILL_DIR/scripts/prepare_case.py" ] || SKILL_DIR=/app/submission
-TOOLS="$SKILL_DIR/scripts"
-S=/app/work/latex-case
-mkdir -p /app/work /app/output
-python3 "$TOOLS/prepare_case.py" --input-dir /input --stage "$S"
-```
+2. **按需查看错误上下文、系统字体/宏包与材料原文**
+   ```bash
+   python3 "$S/scripts/find.py" --work /app/work/w13 --errors
+   python3 "$S/scripts/find.py" --work /app/work/w13 --project
+   python3 "$S/scripts/find.py" --work /app/work/w13 --fonts "Noto|Serif|SimSun"
+   python3 "$S/scripts/find.py" --work /app/work/w13 --pkg ctex.sty booktabs.sty
+   python3 "$S/scripts/find.py" --work /app/work/w13 --material "Table|Selectivity"
+   ```
+   - 若 PDF 材料文本层为空或复杂公式/表格提取失真，用 `find.py --render-page <PDF> <页码> --out-png /app/work/w13/pN.png` 直接查看原页。
 
-读取 `$S/materials.json`。索引把 DOCX 的段、表单元格和 PDF 页与原文件相连，ZIP 内的成员带有归档定位符，显式内联文件保留 JSON Pointer。直接读取原始 CSV/BibTeX/TeX 与 case.json 中的科研事实。若 PDF 文本层空、公式或表格提取失真，渲染对应页核对，必要时 OCR。原稿快照在 `$S/baseline`，只修改 `$S/project`。重试时继续已有工作副本。对于编号相同的多个模板样例，要依据题意、正文内容及入口选择目标。
+3. **在 `/app/work/w13/project/` 完成写作/迁移/修复并快速编译迭代**
+   - **从材料写作或迁移模板**：保留指定的 `.cls`/`.sty`、作者宏与目录结构；用真实底稿信息替换所有模板占位符（标题/作者/机构/`[INSERT ... HERE]`，匿名评审任务则按要求保持匿名）；严格保留原实验有效数字、单位、符号、上下标与条件限定；补全正文到公式、图表及 `.bib` 的真实引用。
+   - **修复编译与排版根因**：按 `find.py --errors` 给出的首因行号修复源码（补齐宏包与正确 `hyperref` 加载顺序、对齐 `tabular` 列数、平衡 `$`/`{}`/`\begin..\end`、转义误作注释的数字 `%`、修复图表路径大小写/扩展名、依据 `find.py --fonts` 替换容器缺失商业字体并记录替代说明）。
+   - **宽表防裁切**：遇宽表溢出或 `clipped_pages` 非空时，优先采用列换行 `p{...}`/`tabularx`、转置、拆表、跨双栏 `table*` 或 `landscape`，禁止用盲目缩放掩盖不可读数据。
+   - **快速迭代检查**（不污染 `project/` 源码目录）：
+     ```bash
+     python3 "$S/scripts/compile_check.py" --work /app/work/w13 --apply-lint
+     ```
+     确认 `error_count == 0`、`unresolved_keys` 为空、`rendered_unresolved_markers == []`、`clipped_pages == []`。
 
-## 在素材上完成本次论文工作
+4. **编写证据报告并执行最终核验与契约打包**（最多修复 2 轮）
+   - 撰写 `/app/work/w13/report.json`（模板见 `report_template.json`）：
+     - `source_mapping`：`source`（材料文件名或 `case.json#/...`）、`source_quote`、`target`（相对 `project` 的 `.tex`）、`target_quote`、`pdf_quote`、`page`、`explanation`；表格行校验加填 `pdf_row`（按视觉左到右列序，支持非相邻列）。
+     - `task_checks`（逐项任务核对）、`change_records`（改动原因）、`uncertainties`（真实缺口或字体替代说明）、`artifact_exports`（如有特定输出文件名映射）、`contract_values`（或写入 `/app/work/w13/answer.json`）。
+   - 运行最终构建与干净目录复编验证：
+     ```bash
+     python3 "$S/scripts/finalize.py" --case /input/case.json --work /app/work/w13 --out /app/output --verify-repro
+     ```
+   - 清零所有 `must_fix`（编译错误、未解析 `??`/cite/ref、页面文字裁切、模板占位符残留、逐条证据失败、复编失败、契约缺失/类型错误）。非阻断 `warnings` 与诚实 `uncertainties` 不会把完整产物误降为 `partial`。
 
-1. **已有工程**。用 `inspect_project.py --project-dir /app/work/latex-case/project --out /app/work/latex-case/map.json` 识别入口、构建目录和缺失依赖。多主文件时用 `--main-tex 相对路径` 指定。若模板的构建说明要求从工程根运行，传 `--build-cwd .`。保留指定文类、模板宏、作者命令、图表文件以及实际引用的子目录。参考原始源文件或用编译工具在独立工作副本重现错误。
-2. **写作、迁移或从材料创建稿件**。亲自完成要求的段落、公式、图表、引用与模板必填项。若输入是片段、Word、PDF 或内联事实，在 `project` 下用指定模板建立入口和可编辑子文件。若未指定模板，可选与目标文体匹配的标准文类。按底稿逐项保留有效数字、符号、上下标、单位、样本量与限定语。跨页表用重复表头，双栏稿先选择可读列宽或跨栏浮动体。用提供的图和数据，补齐正文到公式、表、图及文献的真实引用。依据原文和 BibTeX 条目解决歧义，缺 DOI、作者或实验值时显式记缺。外部文献不足时只写有来源的内容。
-3. **定位并修源码**。从编译日志中的首个独立根因找到源文件与行号，并检查同一根因引发的级联错误。确定性修复可用 `lint_and_fix_tex.py --project /app/work/latex-case/project --main 入口相对路径 --apply --out-log /app/work/latex-case/lint.json --out-diff /app/work/latex-case/lint.diff`。检查实际 diff。对剩余错误按源码改正，例如对齐列数与跨列单元格、检查数学环境和花括号、给同一对象的标签及引用同步改名、从实际图片目录恢复路径。先查模板已加载的包，保留作者宏和科研内容。遇字体缺失，以字体清单确认替换与字符覆盖，将模板允许的替代字体记入说明。强制指定的字体或文类缺失则记录限制。
-4. **写下可核验依据**。在 `$S/report.json` 写对象。按下面字段保留实际证据，键名需与该案例的契约一致。对于只要求修复的稿件，可选关键未变的数值或公式佐证科学内容保真。
-   - `source_mapping` 数组。每条给 `source`（materials.json 来源标签或 `case.json#/路径`）、`source_quote`（原文短引）、`target`（相对工程根的 .tex）、`target_quote`（实际 TeX 字符串）与解释。可另给 `pdf_quote` 和页码 `page` 核验渲染值。表格应选源材料中的组标与数值，给 `pdf_row` 数组（字符串按实际列序），例如 `["2.0","21.7"]`，可查出虽在同页却排错行的数值。正文、公式和表格有不同来源时分别定位。
-   - `task_checks` 数组。对照实际要求写 `requirement`、`status`（passed / partial / failed）和 `evidence`（源文件、标签、目标页或命令结果）。打开 PDF 核对表头与最后一列、公式编号及断行、字体缺字、图注和模板位置，特别检查改动所在页。页数和文件哈希不能验证科学含义。
-   - `change_records`、`uncertainties` 记录有意义的修改原因、证据冲突与尚缺材料。`contract_values` 仅填写原 `output_contract` 额外要求的实质产物或数据，按原字段名、类型、路径和语义交付。案例指定文件名时，在 `artifact_exports` 写“目标相对路径 → 已生成的输出相对路径”，如 `{"deliverables/revised.pdf":"paper.pdf","deliverables/editable":"latex_project"}`。自制变更表应先在工作项目中生成并验证，再从 `latex_project/…` 导出。给 `contract_values` 中约定的文件字段填写对应目标路径。
+5. **最终自查**
+   - 检查 `/app/output/result.json`（含 `case_id`、全部契约字段、真实 `status`）、`previews/page_*.png`、`latex_project/build_repro.sh` 及 `evidence_checks.json`。
 
-## 构建、核验、交付
+## Validation Checklist
 
-在撰写出可编辑稿后先运行下列命令，加 `--draft` 并省略尚未生成的 `--report`。草稿会在输出目录留下真实源码、可生成的 PDF、诊断和契约字段，供中断时复核。草稿仅编译修订版，完善报告和版面验收后移除 `--draft`，再交正式结果。各工具调用可以独立启动 shell。
+1. **Compile Zero Errors**：最终源码在指定引擎（`pdflatex`/`xelatex`/`lualatex`）下多遍编译 `error_count == 0` 且生成非空 PDF。
+2. **Zero Unresolved Refs & Cites**：日志无未定义引用/文献，渲染 PDF 无 `??` 或 `[?]` 标记。
+3. **Layout No Clipping**：核心正文/表格无边界裁切（`clipped_pages == []`），宽表数值与单位完整可读。
+4. **No Template Placeholders**：无残留 `Your Paper Title`、`Firstname Lastname`、`[INSERT ... HERE]` 等待填文本。
+5. **Source Evidence Verified**：`source_mapping` 与 `pdf_row` 在原材料、最终 `.tex` 与渲染 PDF 中真实定位，无串行或改数。
+6. **Reproducible Delivery**：生成 `build_repro.sh` 并在干净临时目录复编页数一致、`??` 为零，PNG 预览可用。
+7. **Contract & Artifacts Valid**：完全符合 `output_contract`（含封闭 schema 与自定义 `status` 枚举），所有声明文件路径真实非空。
 
-```sh
-K=/skills/weekly-skill
-[ -f "$K/scripts/build_latex_result.py" ] || K=/app/submission
-S=/app/work/latex-case
-python3 "$K/scripts/build_latex_result.py" --input-dir "$S/baseline" --case /input/case.json \
-  --project-dir "$S/project" --report "$S/report.json" --stage "$S" --material-dir /input \
-  --work-dir /app/work --output-dir /app/output --no-fix
-```
+## Failure Modes
 
-需要指定引擎时追加 `--engine pdflatex`、`xelatex` 或 `lualatex`。查看最终 `result.json` 及 `evidence/delivery_record.json` 的 artifacts，阅读 `evidence/build_comparison.json`。若契约规定 `additionalProperties: false`，请在完整交付清单中查看扩展诊断。按报告的 JSON Pointer 修复缺少的嵌套字段、实际文件或类型不符，再重建。对照原稿与修订稿在本环境的实际入口、引擎版本、各遍退出码、引用、报警、页数和源码差异。没有起始 TeX 的案例仅记录本次可观察到的构建。即使命令退出非零，也先读已保存的诊断，依据具体证据回到工作副本修复。传入 stage、原始材料和 report 后，打包工具会生成 `/app/output/evidence_checks.json`。打开这份文件，检查可检索的原文、最终源码和 PDF 短引的位置，对手工核验项记录页码和可见内容。对 `ambiguous_numeric_percent`，比对底稿并修正被注释吞掉的文字；若确认是有意注释，使用 report 的 `confirmed_comments` 准确记录 `file`、`line` 和 `reason`。
+| 现象 | 处置动作 |
+|---|---|
+| 缺失模板 `.cls`/`.sty` 且系统无安装 | 用 `find.py --pkg` 核查；若为官方专属类文件缺失，诚实记录 `missing_file_or_cls` 与 `uncertainties`，不伪造编译 |
+| XeLaTeX/LuaLaTeX 报字体未找到 | 用 `find.py --fonts` 查询容器已安装中英文字体，替换为可用开源字体并在 `uncertainties`/`change_records` 说明 |
+| `biblatex` 与 `bibtex` 后端冲突 | 检查 `.bcf` 与 `\usepackage[backend=...]{biblatex}`，`compile_latex.py` 自动匹配 `biber`/`bibtex` |
+| 子目录入口 `paper/main.tex` 找不到 `sections/` | 传 `--build-cwd .`（相对工程根构建）并检查 `\graphicspath` |
+| 数字后 `%` 误作注释吞掉单位或 `\\` | 修复源码为 `\%`，或若确属有意注释则记入 `report.json["confirmed_comments"]` |
+| 封闭 `output_contract` 报 extra/type 错误 | 对照 `answer_template.json` 与 `case_brief.md` 契约树，在 `answer.json` 补齐准确键名与类型 |
 
-对 `??`、未解析 cite、越界表格、缺字或逐条证据失败，修正后重新打包并检查。核对模板中仍可见的待填标题、作者、机构与正文插入提示，用底稿中的真实信息替换。匿名评审按任务要求保留匿名格式，材料未给出的作者资料应记录缺口。打开被标记的具体 PDF 页和 PNG。遇宽表时先定位实际不可见的列或读数；可按表意换行、转置、拆表、跨双栏或改用横页，保持原有列义、单位和全部有效数字。对改后表格逐行检查组别与数值，并复核裁切位置和最后一页。确认交付的项目可从干净目录复编，最终 JSON 有原 `case_id`、全部契约字段和真实状态。保留已完成部分，区分“缺输入”“未验证”“构建失败”，将具体文件与下一步写入结果。每案例预算 900 秒，先保存可编辑稿与现有证据，再改善排版。
+## Budget Guardrail
 
-可直接运行的最小案例和书写报告的示例见 [README.md](README.md)。
+- 单案例预算 **900 秒 / 64 次模型请求**：若工具调用接近 40 次或耗时超 600 秒，立即运行 `finalize.py` 交付当前已编辑源码、编译结果与诚实 `partial` 诊断。

@@ -178,9 +178,14 @@ def final_claim_audit(coverage, qa_report, *, resolutions=(), evidence_root=None
     checked = {(r.get("occurrence_index"), r.get("cite_key")): r for r in qa_report.get("claim_evidence", [])
                if r.get("verdict") == "supported" and r.get("quote_located")}
     by_clause = defaultdict(list)
+    by_quote = []
     for item in resolutions or ():
-        if isinstance(item, dict) and isinstance(item.get("claim_id"), str):
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("claim_id"), str) and item["claim_id"]:
             by_clause[item["claim_id"]].append(item)
+        elif isinstance(item.get("claim_quote"), str) and item["claim_quote"].strip():
+            by_quote.append(item)
     blocking, queue, resolved = [], [], []
     indexed_markers = []
     for clause in clauses:
@@ -211,7 +216,10 @@ def final_claim_audit(coverage, qa_report, *, resolutions=(), evidence_root=None
                                  "cite_key": ident[1], "claim_quote": claim, "compared_claim": comparison_claim, "source_quote": source,
                                  "source_field": review.get("source_field"), "source_file": review.get("source_file"),
                                  "page": review.get("page"), "conflicts": flags})
-        decisions = by_clause.get(clause["id"], [])
+        decisions = list(by_clause.get(clause["id"], []))
+        if not decisions and by_quote:
+            cq_fold = fold(clause["quote"])
+            decisions = [r for r in by_quote if fold(r["claim_quote"]) in cq_fold]
         if clause.get("triage") != "inspect_missing_citation" and not (decisions and clause.get("triage") == "author_result_or_method"):
             continue
         text = clause["quote"]

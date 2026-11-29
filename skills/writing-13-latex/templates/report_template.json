@@ -1,0 +1,25 @@
+{
+  "source_mapping": [
+    {
+      "source": "measurements.csv",
+      "source_quote": "1.0,12.4",
+      "target": "sections/results.tex",
+      "target_quote": "1.0 & 12.4",
+      "pdf_quote": "12.4",
+      "explanation": "Data row 1: flow rate and pressure drop.",
+      "pdf_row": ["1.0", "12.4"]
+    }
+  ],
+  "task_checks": [
+    {
+      "requirement": "All supplied measurements and units are preserved and referenced in prose",
+      "status": "passed",
+      "evidence": "sections/results.tex and compiled PDF page 1"
+    }
+  ],
+  "change_records": [],
+  "uncertainties": [],
+  "confirmed_comments": [],
+  "artifact_exports": {},
+  "contract_values": {}
+}

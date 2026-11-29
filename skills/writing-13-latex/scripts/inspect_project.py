@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Discover a TeX entry point, its reachable source files, assets and build tools."""
+"""Discover a TeX entry point, template macros, installed assets/fonts, and build tools."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import re
 from pathlib import Path
 
-from tex_utils import probe_tool_version, write_json_atomic
+from tex_utils import probe_fonts, probe_tex_assets, probe_tool_version, write_json_atomic
 
 DOC_CLASS_RE = re.compile(r"\\documentclass\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}")
 PKG_RE = re.compile(r"\\(?:usepackage|RequirePackage)\s*(?:\[([^\]]*)\]\s*)?\{([^}]+)\}")
@@ -16,23 +16,57 @@ ENGINE_RE = re.compile(r"^\s*%\s*!\s*TeX\s+(?:TS-)?program\s*=\s*(pdflatex|xelat
 INCLUDE_RE = re.compile(r"\\(input|include|subfile)\b\s*(?:\{([^}]+)\}|([^\s{}%]+))|\\(subimport|import)\s*\{([^}]*)\}\s*\{([^}]+)\}")
 GRAPHICS_RE = re.compile(r"\\includegraphics\*?\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}")
 BIB_RE = re.compile(r"\\(?:bibliography|addbibresource)\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}")
+MACRO_DEF_RE = re.compile(r"\\(?:newcommand|renewcommand|DeclareRobustCommand|NewDocumentCommand)\*?\s*\{\\([A-Za-z@]+)\}")
+REQ_META_RE = re.compile(r"\\(title|author|affil|affiliation|institute|keywords|abstract|email|corref|IEEEauthorblockN|acmConference)\b")
 
 
-def _text(path):
+def _text(path: Path):
     raw = path.read_text(encoding="utf-8-sig", errors="replace")
     cleaned = re.sub(r"(?<!\\)((?:\\\\)*)%[^\n]*", r"\1", raw)
     return raw, cleaned
 
 
-def inspect_latex_project(project_dir: Path, main_tex_hint: str | None = None, *,
-                          build_cwd_hint: str | Path | None = None, probe_tools: bool = True) -> dict:
+def _summarize_template(root: Path, local_template_files: list[str], docclass: str | None) -> dict:
+    macros: list[str] = []
+    required_meta: list[str] = []
+    for rel in local_template_files:
+        p = (root / rel)
+        if not p.is_file():
+            continue
+        _, cleaned = _text(p)
+        for m in MACRO_DEF_RE.finditer(cleaned):
+            if m.group(1) not in macros:
+                macros.append("\\" + m.group(1))
+        for m in REQ_META_RE.finditer(cleaned):
+            if "\\" + m.group(1) not in required_meta:
+                required_meta.append("\\" + m.group(1))
+    return {
+        "documentclass": docclass,
+        "local_files": local_template_files,
+        "defined_macros": macros[:40],
+        "metadata_commands": required_meta[:25],
+    }
+
+
+def inspect_latex_project(
+    project_dir: Path,
+    main_tex_hint: str | None = None,
+    *,
+    build_cwd_hint: str | Path | None = None,
+    probe_tools: bool = True,
+) -> dict:
     root = project_dir.resolve()
     named_roots = {"main", "paper", "manuscript", "article", "thesis"}
     ancillary = {"template", "templates", "example", "examples", "sample", "samples", "docs"}
-    def rank(path):
+
+    def rank(path: Path):
         relative = path.relative_to(root)
-        return (bool(ancillary.intersection(p.lower() for p in relative.parts)),
-                path.stem.lower() not in named_roots, len(relative.parts), relative.as_posix())
+        return (
+            bool(ancillary.intersection(p.lower() for p in relative.parts)),
+            path.stem.lower() not in named_roots,
+            len(relative.parts),
+            relative.as_posix(),
+        )
 
     sources = sorted((p for p in root.rglob("*.tex") if p.is_file() and p.resolve().is_relative_to(root)), key=rank)
     candidates = [p for p in sources if DOC_CLASS_RE.search(_text(p)[1])]
@@ -42,11 +76,21 @@ def inspect_latex_project(project_dir: Path, main_tex_hint: str | None = None, *
     else:
         main = candidates[0] if candidates else None
 
-    result = {"schema_version": "writing-13-project-map/v1", "found": main is not None,
-              "project_dir": str(project_dir), "main_tex": None,
-              "main_candidates": [p.relative_to(root).as_posix() for p in candidates],
-              "missing_assets": [], "tex_files": [], "bib_files": [], "graphic_files": [],
-              "local_template_files": [], "packages": [], "fonts_requested": [], "dynamic_paths": []}
+    result: dict = {
+        "schema_version": "writing-13-project-map/v2",
+        "found": main is not None,
+        "project_dir": str(project_dir),
+        "main_tex": None,
+        "main_candidates": [p.relative_to(root).as_posix() for p in candidates],
+        "missing_assets": [],
+        "tex_files": [],
+        "bib_files": [],
+        "graphic_files": [],
+        "local_template_files": [],
+        "packages": [],
+        "fonts_requested": [],
+        "dynamic_paths": [],
+    }
     if not main:
         result["missing_assets"].append({"type": "main_tex", "ref": str(main_tex_hint or "documentclass"), "from": "."})
         return result
@@ -58,28 +102,64 @@ def inspect_latex_project(project_dir: Path, main_tex_hint: str | None = None, *
         directories = [work]
     else:
         directories = list(dict.fromkeys((main.parent, root)))
-    # Prefer the entrypoint directory on ties, preserving existing callers. A nested main
-    # can instead use the project root as cwd, depending on how its literal assets are named.
     inspected = [_scan_from(root, main, work) for work in directories]
-    winner = min(inspected, key=lambda scan: (
-        len(scan["missing_assets"]),
-        -sum(len(scan[k]) for k in ("tex_files", "bib_files", "graphic_files", "local_template_files")),
-    ))
+    winner = min(
+        inspected,
+        key=lambda scan: (
+            len(scan["missing_assets"]),
+            -sum(len(scan[k]) for k in ("tex_files", "bib_files", "graphic_files", "local_template_files")),
+        ),
+    )
     result.update(winner)
+    result["template_summary"] = _summarize_template(root, result["local_template_files"], result.get("documentclass"))
+
     if probe_tools:
-        result["toolchain"] = {tool: probe_tool_version(tool) for tool in
-                               (result["recommended_engine"], result["bib_tool"]) if tool}
+        result["toolchain"] = {
+            tool: probe_tool_version(tool) for tool in (result["recommended_engine"], result["bib_tool"]) if tool
+        }
+        # Probe system availability of documentclass and packages via kpsewhich
+        local_stems = {Path(f).stem for f in result["local_template_files"]}
+        asset_queries = []
+        if result.get("documentclass") and result["documentclass"] not in local_stems:
+            asset_queries.append(result["documentclass"] + ".cls")
+        for pkg in result.get("packages", []):
+            if pkg not in local_stems:
+                asset_queries.append(pkg + ".sty")
+        probed = probe_tex_assets(asset_queries)
+        result["missing_system_packages"] = [k for k, v in probed.items() if v is None]
+
+        # Probe system fonts when XeLaTeX/LuaLaTeX or explicit font commands are used
+        if result["recommended_engine"] in ("xelatex", "lualatex") or result.get("fonts_requested"):
+            finfo = probe_fonts()
+            result["font_probe"] = finfo
+            installed = {f.casefold() for f in finfo.get("families", [])}
+            if finfo.get("available"):
+                missing_fonts = [
+                    req for req in result.get("fonts_requested", [])
+                    if req.casefold() not in installed and not any(req.casefold() in inst for inst in installed)
+                ]
+                result["missing_fonts"] = missing_fonts
+            else:
+                result["missing_fonts"] = []
     return result
 
 
-def _scan_from(root, main, work):
-    result = {"missing_assets": [], "tex_files": [], "bib_files": [], "graphic_files": [],
-              "local_template_files": [], "packages": [], "fonts_requested": [], "dynamic_paths": []}
+def _scan_from(root: Path, main: Path, work: Path):
+    result = {
+        "missing_assets": [],
+        "tex_files": [],
+        "bib_files": [],
+        "graphic_files": [],
+        "local_template_files": [],
+        "packages": [],
+        "fonts_requested": [],
+        "dynamic_paths": [],
+    }
     raw, main_text = _text(main)
     magic = ENGINE_RE.search(raw)
     doc_class = DOC_CLASS_RE.search(main_text)
     result.update(main_tex=main.relative_to(root).as_posix(), documentclass=doc_class.group(1) if doc_class else None)
-    search_graphics = []
+    search_graphics: list[Path] = []
     visited = set()
     unicode_needed = False
     lua_needed = False
@@ -112,6 +192,7 @@ def _scan_from(root, main, work):
         origin = path.relative_to(root).as_posix()
         add(kind, origin)
         _, txt = _text(path)
+
         def line_at(match):
             return txt.count("\n", 0, match.start()) + 1
 
@@ -154,7 +235,14 @@ def _scan_from(root, main, work):
                     add("bib_files", resolved.relative_to(root).as_posix())
         for m in GRAPHICS_RE.finditer(txt):
             ref = m[1].strip()
-            resolved = resolve_ref(ref, [base, work, *search_graphics], ["", ".pdf", ".png", ".jpg", ".jpeg", ".eps", ".mps"], "graphic", origin, line_at(m))
+            resolved = resolve_ref(
+                ref,
+                [base, work, *search_graphics],
+                ["", ".pdf", ".png", ".jpg", ".jpeg", ".eps", ".mps"],
+                "graphic",
+                origin,
+                line_at(m),
+            )
             if resolved:
                 add("graphic_files", resolved.relative_to(root).as_posix())
 
@@ -174,7 +262,7 @@ def main() -> int:
     args = parser.parse_args()
     res = inspect_latex_project(Path(args.project_dir), args.main_tex, build_cwd_hint=args.build_cwd)
     write_json_atomic(Path(args.out), res)
-    print(json.dumps({k: res.get(k) for k in ("found", "main_tex", "build_cwd", "recommended_engine", "bib_tool", "missing_assets")}, ensure_ascii=False))
+    print(json.dumps({k: res.get(k) for k in ("found", "main_tex", "build_cwd", "recommended_engine", "bib_tool", "missing_assets", "missing_system_packages", "missing_fonts")}, ensure_ascii=False))
     return 0 if res["found"] else 1
 
 

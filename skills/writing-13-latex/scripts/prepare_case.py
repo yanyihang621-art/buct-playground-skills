@@ -114,6 +114,31 @@ def docx_text(path, *, stage_root=None, media_dir=None, images=None):
 
 def pdf_text(path):
     try:
+        from parse_pdf import run_parse_pipeline
+        with tempfile.TemporaryDirectory(prefix="w13-pdf-") as tmp:
+            doc = run_parse_pipeline(path, Path(tmp), ocr_mode="off", save_crops=False)
+        if doc.get("status") != "refused" and doc.get("blocks"):
+            by_page = {}
+            tables_by_id = {t["table_id"]: t for t in doc.get("tables", [])}
+            for blk in doc["blocks"]:
+                if blk.get("role") in ("figure_text", "publication_notice"):
+                    continue
+                pno = int(blk.get("page") or 1)
+                if blk.get("role") == "table_ref":
+                    tab = tables_by_id.get(blk.get("table_id"))
+                    txt = (tab.get("markdown") or tab.get("caption") or "") if tab else blk.get("text", "")
+                else:
+                    txt = blk.get("structured_text") or blk.get("text") or ""
+                if txt.strip():
+                    by_page.setdefault(pno, []).append(txt.strip())
+            if by_page:
+                return "\n".join(
+                    f"[PDF page {n}]\n" + "\n".join(by_page[n])
+                    for n in sorted(by_page)
+                )
+    except Exception:
+        pass
+    try:
         import fitz
     except ImportError:
         tool = shutil.which("pdftotext")
@@ -124,7 +149,7 @@ def pdf_text(path):
         pages = result.stdout.decode("utf-8").split("\f")
     else:
         with fitz.open(path) as doc:
-            pages = [p.get_text(sort=True) for p in doc]
+            pages = [p.get_text("text") for p in doc]
     if not any(p.strip() for p in pages):
         raise ValueError("text layer empty; inspect page images or OCR")
     return "\n".join(f"[PDF page {n}]\n{p}" for n, p in enumerate(pages, 1) if p.strip())

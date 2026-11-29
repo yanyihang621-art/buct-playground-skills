@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-Python multi-format bibliographic parser (.bib, .ris, .enw, .json, .txt)."""
+"""Pure-Python multi-format bibliographic parser (.bib, .ris, .enw, .json, .csv, .txt)."""
 
 from __future__ import annotations
 
@@ -22,10 +22,12 @@ from io_utils import (
     normalize_doi,
     parse_year,
     split_authors_raw,
+    strip_latex_accents,
     write_json_atomic,
 )
 
 BIB_ENTRY_HEAD_RE = re.compile(r"@([A-Za-z]+)\s*([({])\s*([^,\s]+)\s*,")
+BIB_STRING_RE = re.compile(r"@string\s*([({])\s*([A-Za-z0-9_:-]+)\s*=\s*", re.IGNORECASE)
 PLAIN_REF_HEAD_RE = re.compile(r"^\s*(?:[\[［](\d+)[\]］]|(\d{1,4})[.、)]\s+)\s*(\S.*)$")
 
 
@@ -60,10 +62,11 @@ def _extract_quoted_value(text: str, pos: int) -> Tuple[str, int]:
     return "".join(out), len(text)
 
 
-def _parse_bib_fields(body: str) -> Dict[str, str]:
+def _parse_bib_fields(body: str, macros: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     fields: Dict[str, str] = {}
     i = 0
     n = len(body)
+    macros = macros or {}
     while i < n:
         while i < n and body[i] in " \t\r\n,":
             i += 1
@@ -74,17 +77,30 @@ def _parse_bib_fields(body: str) -> Dict[str, str]:
             break
         key = m.group(1).lower()
         i += m.end()
-        if i >= n:
+        chunks: List[str] = []
+        while i < n:
+            while i < n and body[i] in " \t\r\n":
+                i += 1
+            if i >= n or body[i] in ",}":
+                break
+            if body[i] == "{":
+                val, i = _extract_balanced_braces(body, i)
+                chunks.append(val)
+            elif body[i] == '"':
+                val, i = _extract_quoted_value(body, i)
+                chunks.append(val)
+            else:
+                m2 = re.match(r"([^,#\r\n}]+)", body[i:])
+                val = (m2.group(1) if m2 else "").strip()
+                i += len(m2.group(0)) if m2 else 1
+                chunks.append(macros.get(val.lower(), val))
+            while i < n and body[i] in " \t\r\n":
+                i += 1
+            if i < n and body[i] == "#":
+                i += 1
+                continue
             break
-        if body[i] == "{":
-            val, i = _extract_balanced_braces(body, i)
-        elif body[i] == '"':
-            val, i = _extract_quoted_value(body, i)
-        else:
-            m2 = re.match(r"([^,\r\n}]+)", body[i:])
-            val = m2.group(1) if m2 else ""
-            i += len(val)
-        fields[key] = re.sub(r"\s+", " ", val).strip()
+        fields[key] = re.sub(r"\s+", " ", "".join(chunks)).strip()
     return fields
 
 
@@ -107,6 +123,17 @@ def _make_record(
     source_file: str,
     line_no: int,
     raw_format: str,
+    publisher: Optional[str] = None,
+    address: Optional[str] = None,
+    editors: Optional[List[str]] = None,
+    edition: Optional[str] = None,
+    access_date: Optional[str] = None,
+    article_number: Optional[str] = None,
+    pmid: Optional[str] = None,
+    isbn: Optional[str] = None,
+    issn: Optional[str] = None,
+    alt_title: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> Dict[str, Any]:
     missing: List[str] = []
     if not title:
@@ -115,26 +142,37 @@ def _make_record(
         missing.append("authors")
     if year is None:
         missing.append("year")
-    if not venue and not arxiv_id:
+    if not venue and not arxiv_id and not publisher:
         missing.append("venue")
-    if not doi and not arxiv_id and not url:
+    if not doi and not arxiv_id and not url and not pmid and not isbn:
         missing.append("identifier")
 
     return {
         "raw_key": cite_key,
         "entry_type": entry_type.lower(),
         "title": title,
+        "alt_title": alt_title or None,
         "authors": authors,
+        "editors": editors or [],
         "year": year,
         "venue": venue or None,
+        "publisher": publisher or None,
+        "address": address or None,
+        "edition": edition or None,
         "volume": volume or None,
         "issue": issue or None,
         "pages": pages or None,
+        "article_number": article_number or None,
         "doi": normalize_doi(doi),
         "arxiv_id": extract_arxiv_id(arxiv_id or url),
+        "pmid": pmid or None,
+        "isbn": isbn or None,
+        "issn": issn or None,
         "url": url or None,
+        "access_date": access_date or None,
         "keywords": keywords or [],
         "abstract": abstract or None,
+        "note": note or None,
         "language": detect_language(title + " " + " ".join(authors)),
         "missing_fields": missing,
         "source_provenance": [
@@ -153,6 +191,17 @@ def parse_bibtex_file(path: Path) -> List[Dict[str, Any]]:
 
 
 def parse_bibtex_text(text: str, source: str) -> List[Dict[str, Any]]:
+    macros: Dict[str, str] = {}
+    for sm in BIB_STRING_RE.finditer(text):
+        p = sm.end()
+        if p < len(text) and text[p] == "{":
+            val, _ = _extract_balanced_braces(text, p)
+        elif p < len(text) and text[p] == '"':
+            val, _ = _extract_quoted_value(text, p)
+        else:
+            continue
+        macros[sm.group(2).lower()] = re.sub(r"\s+", " ", val).strip()
+
     records: List[Dict[str, Any]] = []
     pos = 0
     while True:
@@ -166,7 +215,6 @@ def parse_bibtex_text(text: str, source: str) -> List[Dict[str, Any]]:
             full_entry, pos = _extract_balanced_braces(text, m.start(2))
             body = full_entry.partition(",")[2]
         else:
-            # A parenthesized outer entry may still use nested {braced values}.
             start = pos = m.end()
             while pos < len(text):
                 if text[pos] == "{":
@@ -181,10 +229,17 @@ def parse_bibtex_text(text: str, source: str) -> List[Dict[str, Any]]:
             pos += 1
         if etype in ("string", "preamble", "comment"):
             continue
-        f = _parse_bib_fields(body)
-        title = f.get("title", "").replace("{", "").replace("}", "")
+        f = _parse_bib_fields(body, macros)
+        title = strip_latex_accents(f.get("title", ""))
+        alt_title = strip_latex_accents(f.get("title_zh") or f.get("origtitle") or f.get("trans_title") or "")
         authors = split_authors_raw(f.get("author", ""))
-        venue = f.get("journal") or f.get("journaltitle") or f.get("booktitle") or f.get("publisher") or f.get("school") or ""
+        editors = split_authors_raw(f.get("editor", ""))
+        venue = strip_latex_accents(
+            f.get("journal") or f.get("journaltitle") or f.get("booktitle") or f.get("school") or f.get("institution") or ""
+        )
+        publisher = strip_latex_accents(f.get("publisher") or f.get("organization") or "")
+        if not venue and publisher and etype in ("book", "monograph"):
+            venue = publisher
         if f.get("archiveprefix", "").lower() == "arxiv" or "arxiv" in venue.lower():
             etype = "preprint"
         arxiv_id = extract_arxiv_id(f.get("eprint") or f.get("arxivid")) or extract_arxiv_id(venue) or extract_arxiv_id(f.get("url"))
@@ -194,17 +249,28 @@ def parse_bibtex_text(text: str, source: str) -> List[Dict[str, Any]]:
                 cite_key=key,
                 entry_type=etype,
                 title=title,
+                alt_title=alt_title or None,
                 authors=authors,
+                editors=editors,
                 year=parse_year(f.get("year") or f.get("date")),
                 venue=venue,
+                publisher=publisher or None,
+                address=strip_latex_accents(f.get("address") or f.get("location") or "") or None,
+                edition=f.get("edition") or None,
                 volume=f.get("volume"),
                 issue=f.get("number") or f.get("issue"),
                 pages=f.get("pages"),
+                article_number=f.get("eid") or f.get("article-number"),
                 doi=f.get("doi"),
                 arxiv_id=arxiv_id,
+                pmid=f.get("pmid"),
+                isbn=f.get("isbn"),
+                issn=f.get("issn"),
                 url=f.get("url"),
+                access_date=f.get("urldate") or f.get("access_date"),
                 keywords=kw,
-                abstract=f.get("abstract"),
+                abstract=strip_latex_accents(f.get("abstract", "")) or None,
+                note=f.get("note"),
                 source_file=source,
                 line_no=line_no,
                 raw_format="bibtex",
@@ -222,7 +288,19 @@ def parse_ris_text(text: str, source: str) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     cur: Optional[Dict[str, Any]] = None
     start_line = 1
-    ris_type_map = {"JOUR": "article", "CONF": "inproceedings", "CPAPER": "inproceedings", "BOOK": "book", "THES": "thesis"}
+    ris_type_map = {
+        "JOUR": "article",
+        "CONF": "inproceedings",
+        "CPAPER": "inproceedings",
+        "BOOK": "book",
+        "CHAP": "incollection",
+        "THES": "thesis",
+        "RPRT": "report",
+        "PAT": "patent",
+        "STAND": "standard",
+        "ELEC": "electronic",
+        "DATA": "dataset",
+    }
 
     if lines and not lines[-1].strip().startswith("ER"):
         lines.append("ER  -")
@@ -232,7 +310,7 @@ def parse_ris_text(text: str, source: str) -> List[Dict[str, Any]]:
             continue
         tag, val = m.group(1), m.group(2).strip()
         if tag == "TY":
-            cur = {"authors": [], "keywords": [], "type": ris_type_map.get(val.upper(), "article")}
+            cur = {"authors": [], "editors": [], "keywords": [], "type": ris_type_map.get(val.upper(), "article")}
             start_line = idx
         elif tag == "ER" and cur is not None:
             idx_num = len(records) + 1
@@ -244,15 +322,22 @@ def parse_ris_text(text: str, source: str) -> List[Dict[str, Any]]:
                     cite_key=cur.get("id") or f"ris_{idx_num}",
                     entry_type=cur["type"],
                     title=cur.get("title", ""),
+                    alt_title=cur.get("alt_title"),
                     authors=cur["authors"],
+                    editors=cur["editors"],
                     year=parse_year(cur.get("year")),
                     venue=cur.get("venue"),
+                    publisher=cur.get("pb"),
+                    address=cur.get("cy"),
+                    edition=cur.get("et"),
                     volume=cur.get("vl"),
                     issue=cur.get("is"),
                     pages=pages or None,
                     doi=cur.get("do"),
                     arxiv_id=extract_arxiv_id(cur.get("url") or cur.get("venue")),
+                    isbn=cur.get("sn"),
                     url=cur.get("url"),
+                    access_date=cur.get("y2"),
                     keywords=cur["keywords"],
                     abstract=cur.get("ab"),
                     source_file=source,
@@ -264,12 +349,18 @@ def parse_ris_text(text: str, source: str) -> List[Dict[str, Any]]:
         elif cur is not None:
             if tag in ("AU", "A1"):
                 cur["authors"].append(val)
+            elif tag in ("ED", "A2"):
+                cur["editors"].append(val)
             elif tag in ("TI", "T1"):
                 cur["title"] = val
-            elif tag in ("JO", "T2", "JF"):
+            elif tag == "TT":
+                cur["alt_title"] = val
+            elif tag in ("JO", "T2", "JF", "BT"):
                 cur["venue"] = val
             elif tag in ("PY", "Y1"):
                 cur["year"] = val
+            elif tag == "Y2":
+                cur["y2"] = val
             elif tag == "VL":
                 cur["vl"] = val
             elif tag == "IS":
@@ -280,6 +371,14 @@ def parse_ris_text(text: str, source: str) -> List[Dict[str, Any]]:
                 cur["ep"] = val
             elif tag == "DO":
                 cur["do"] = val
+            elif tag == "PB":
+                cur["pb"] = val
+            elif tag == "CY":
+                cur["cy"] = val
+            elif tag == "ET":
+                cur["et"] = val
+            elif tag == "SN":
+                cur["sn"] = val
             elif tag in ("UR", "L2"):
                 cur["url"] = val
             elif tag == "ID":
@@ -311,14 +410,19 @@ def parse_enw_text(text: str, source: str) -> List[Dict[str, Any]]:
                 cite_key=cur.get("label") or f"enw_{idx_num}",
                 entry_type=cur.get("type", "article"),
                 title=cur.get("title", ""),
+                alt_title=cur.get("alt_title"),
                 authors=cur["authors"],
+                editors=cur["editors"],
                 year=parse_year(cur.get("year")),
                 venue=cur.get("venue"),
+                publisher=cur.get("publisher"),
+                address=cur.get("address"),
                 volume=cur.get("vl"),
                 issue=cur.get("is"),
                 pages=cur.get("pages"),
                 doi=cur.get("doi"),
                 arxiv_id=extract_arxiv_id(cur.get("url") or cur.get("venue")),
+                isbn=cur.get("sn"),
                 url=cur.get("url"),
                 keywords=cur["keywords"],
                 abstract=cur.get("ab"),
@@ -334,7 +438,7 @@ def parse_enw_text(text: str, source: str) -> List[Dict[str, Any]]:
             _flush()
             cur = None
             continue
-        m = re.match(r"^%([A-Za-z0-9])\s+(.*)$", s)
+        m = re.match(r"^%([A-Za-z0-9@])\s+(.*)$", s)
         if not m:
             continue
         tag, val = m.group(1), m.group(2).strip()
@@ -342,16 +446,31 @@ def parse_enw_text(text: str, source: str) -> List[Dict[str, Any]]:
             _flush()
             cur = None
         if cur is None:
-            cur = {"authors": [], "keywords": [], "type": "article"}
+            cur = {"authors": [], "editors": [], "keywords": [], "type": "article"}
             start_line = idx
         if tag == "0":
-            cur["type"] = "inproceedings" if "conference" in val.lower() else ("thesis" if "thesis" in val.lower() else "article")
+            low = val.lower()
+            cur["type"] = (
+                "inproceedings" if "conference" in low
+                else "thesis" if "thesis" in low
+                else "book" if "book" in low
+                else "report" if "report" in low
+                else "article"
+            )
         elif tag == "A":
             cur["authors"].append(val)
+        elif tag == "E":
+            cur["editors"].append(val)
         elif tag == "T":
             cur["title"] = val
+        elif tag == "Q":
+            cur["alt_title"] = val
         elif tag in ("J", "B"):
             cur["venue"] = val
+        elif tag == "I":
+            cur["publisher"] = val
+        elif tag == "C":
+            cur["address"] = val
         elif tag == "D":
             cur["year"] = val
         elif tag == "V":
@@ -362,6 +481,8 @@ def parse_enw_text(text: str, source: str) -> List[Dict[str, Any]]:
             cur["pages"] = val
         elif tag == "R":
             cur["doi"] = val
+        elif tag == "@":
+            cur["sn"] = val
         elif tag == "U":
             cur["url"] = val
         elif tag == "K":
@@ -448,26 +569,43 @@ def parse_json_records(data: Any, source: str, pointer: str = "") -> List[Dict[s
         if not isinstance(keywords, list):
             keywords = re.split(r"\s*[;；,]\s*", str(keywords))
         entry_type = _string(pick("entry_type", "type")) or "article"
-        entry_type = {"article-journal": "article", "paper-conference": "inproceedings"}.get(entry_type, entry_type)
+        entry_type = {
+            "article-journal": "article",
+            "paper-conference": "inproceedings",
+            "chapter": "incollection",
+        }.get(entry_type, entry_type)
         rec = _make_record(
             cite_key=_string(pick("cite_key", "raw_key", "citation-key", "id", "key", "ref_id", "citation_key")) or f"json_{len(out) + 1}",
             entry_type=entry_type,
-            title=_string(pick("title", "题名", "标题")),
+            title=strip_latex_accents(_string(pick("title", "题名", "标题"))),
+            alt_title=strip_latex_accents(_string(pick("alt_title", "title_zh", "origtitle", "trans_title"))) or None,
             authors=_author_names(pick("authors", "author", "作者")),
+            editors=_author_names(pick("editors", "editor", "编者")),
             year=parse_year(year_value),
-            venue=_string(pick("venue", "container-title", "journal", "booktitle", "publisher", "期刊", "刊名")),
+            venue=strip_latex_accents(_string(pick("venue", "container-title", "journal", "booktitle", "期刊", "刊名"))),
+            publisher=strip_latex_accents(_string(pick("publisher", "出版社"))) or None,
+            address=strip_latex_accents(_string(pick("address", "publisher-place", "location", "出版地"))) or None,
+            edition=_string(pick("edition", "版次")) or None,
             volume=_string(pick("volume", "卷")),
             issue=_string(pick("issue", "number", "期")),
             pages=_string(pick("pages", "page", "页码")),
+            article_number=_string(pick("article_number", "article-number", "eid")) or None,
             doi=_string(pick("doi")),
             arxiv_id=_string(pick("arxiv_id", "eprint")),
+            pmid=_string(pick("pmid")) or None,
+            isbn=_string(pick("isbn")) or None,
+            issn=_string(pick("issn")) or None,
             url=_string(pick("url")),
+            access_date=_string(pick("access_date", "urldate")) or None,
             keywords=[str(word) for word in keywords if word],
             abstract=_string(pick("abstract", "摘要")),
-            source_file=source, line_no=len(out) + 1, raw_format="json",
+            note=_string(pick("note")) or None,
+            source_file=source,
+            line_no=len(out) + 1,
+            raw_format="json",
         )
         origin = rec["source_provenance"][0]
-        origin.pop("line")  # The array ordinal is not a source line number.
+        origin.pop("line")
         origin["json_pointer"] = location
         label = pick("reference_number", "original_number", "label_number", "序号")
         if label and str(label).isdigit():
@@ -493,15 +631,16 @@ def parse_plain_text(text: str, source: str) -> List[Dict[str, Any]]:
         doi = doi_match.group().rstrip(".,;") if doi_match else None
         if doi and doi.endswith(")") and doi.count(")") > doi.count("("):
             doi = doi[:-1]
+        url_match = re.search(r"https?://[^\s<>\]\[，。\"']+", body)
+        url = url_match.group().rstrip(".,;") if url_match else None
+        acc_match = re.search(r"\[(\d{4}-\d{2}-\d{2})\]", body)
+        access_date = acc_match.group(1) if acc_match else None
         fields = body[:doi_match.start()] if doi_match else body
         fields = re.sub(r"(?i)(?:doi\s*:\s*|https?://(?:dx\.)?doi\.org/)$", "", fields).strip().rstrip(".,;")
         apa = re.match(r"^(.+?)\s*\(\s*((?:18|19|20)\d{2})[a-z]?\s*\)\s*[.。]\s*(.+)", fields)
         if apa:
             author_text, year_text, remainder = apa.groups()
         else:
-            # An initial before a surname is not the end of the authors field ("I. Vale. ...").
-            # In a family-first list the last initial may also be its terminal period.
-            # Keep the first period after a non-initial word, where available.
             author_boundary = re.search(r"(?<!\b[A-Z])\.\s+|。\s*|\.(?=[\u4e00-\u9fff])", fields)
             parts = [fields[:author_boundary.start()], fields[author_boundary.end():]] if author_boundary else [fields]
             author_text, remainder = (parts if len(parts) == 2 else ("", ""))
@@ -513,15 +652,30 @@ def parse_plain_text(text: str, source: str) -> List[Dict[str, Any]]:
             parts = re.split(r"\.\s+|。\s*", remainder, maxsplit=1)
             title, letter, venue_text = parts[0], "", parts[1] if len(parts) == 2 else ""
         venue = re.split(r"[,，]\s*(?=\d|(?:18|19|20)\d{2})", venue_text, maxsplit=1)[0].strip(" ,.")
+        parsed_year = parse_year(year_text)
         vol = re.search(r"[,，]\s*(?:\d{4}\s*[,，]\s*)?(\d+)\s*(?:\(([^)]+)\))?\s*[:：,，]\s*(\d+(?:[-–—]+\d+)?)", venue_text)
+        parsed_vol = vol.group(1) if vol else None
+        if parsed_vol and parsed_year and parsed_vol == str(parsed_year) and not re.search(rf"[,，]\s*{parsed_year}\s*[,，]\s*{parsed_year}\b", venue_text):
+            parsed_vol = None
         rec = _make_record(
             cite_key=f"txt_{label if label is not None else len(records)+1}",
-            entry_type={"M": "book", "C": "inproceedings", "D": "thesis", "EB/OL": "electronic"}.get(letter.upper(), "article"),
-            title=title.strip(), authors=split_authors_raw(author_text.strip(" .。")), year=parse_year(year_text),
-            venue=venue, volume=vol.group(1) if vol else None, issue=vol.group(2) if vol else None,
-            pages=vol.group(3) if vol else None, doi=doi,
-            arxiv_id=extract_arxiv_id(body) if "arxiv" in body.lower() else None, url=None, keywords=[],
-            abstract=None, source_file=source, line_no=idx, raw_format="plain_txt",
+            entry_type={"M": "book", "C": "inproceedings", "D": "thesis", "R": "report", "S": "standard", "P": "patent", "EB/OL": "electronic"}.get(letter.upper(), "article"),
+            title=title.strip(),
+            authors=split_authors_raw(author_text.strip(" .。")),
+            year=parsed_year,
+            venue=venue,
+            volume=parsed_vol,
+            issue=vol.group(2) if vol else None,
+            pages=vol.group(3) if vol else None,
+            doi=doi,
+            arxiv_id=extract_arxiv_id(body) if "arxiv" in body.lower() else None,
+            url=url if not doi or (url and "doi.org/" not in url.lower()) else None,
+            access_date=access_date,
+            keywords=[],
+            abstract=None,
+            source_file=source,
+            line_no=idx,
+            raw_format="plain_txt",
         )
         origin = rec["source_provenance"][0]
         origin["verbatim"] = body
@@ -534,11 +688,14 @@ def parse_plain_text(text: str, source: str) -> List[Dict[str, Any]]:
 def parse_refworks_text(text: str, source: str) -> list:
     """Read the tagged RefWorks text export offered by CNKI."""
     records = []
-    row = {}
+    row: Dict[str, Any] = {}
     start = 1
-    tags = {"T1": "title", "TI": "title", "JF": "journal", "JO": "journal",
-            "YR": "year", "FD": "date", "VO": "volume", "IS": "issue", "DS": "database",
-            "SP": "pages", "DO": "doi", "LK": "url", "AB": "abstract", "ID": "id"}
+    tags = {
+        "T1": "title", "TI": "title", "JF": "journal", "JO": "journal",
+        "YR": "year", "FD": "date", "VO": "volume", "IS": "issue", "DS": "database",
+        "SP": "pages", "DO": "doi", "LK": "url", "AB": "abstract", "ID": "id",
+        "PB": "publisher", "PP": "address",
+    }
 
     def flush():
         for rec in parse_json_records(row, source):
@@ -591,7 +748,7 @@ def parse_text_source(text: str, source: str, suffix: str = "") -> List[Dict[str
                     rec["raw_key"] = origin["raw_key"] = f"row_{reader.line_num}"
                 records.append(rec)
         return records
-    if suffix == ".json" or sample.startswith(("{", '[{', '[\n')):
+    if suffix == ".json" or sample.startswith(("{", "[{", "[\n")):
         return parse_json_records(json.loads(sample), source)
     return parse_plain_text(text, source)
 
@@ -603,8 +760,13 @@ def parse_plain_or_json(path: Path) -> List[Dict[str, Any]]:
 def make_raw_library(records: list, sources: list, errors: list) -> dict:
     for idx, rec in enumerate(records, 1):
         rec["raw_id"] = f"raw_{idx:04d}"
-    return {"schema_version": "writing-04-raw-library/v1", "source_files": list(dict.fromkeys(sources)),
-            "record_count": len(records), "parse_errors": errors, "records": records}
+    return {
+        "schema_version": "writing-04-raw-library/v1",
+        "source_files": list(dict.fromkeys(sources)),
+        "record_count": len(records),
+        "parse_errors": errors,
+        "records": records,
+    }
 
 
 def parse_library_sources(paths: List[Path]) -> Dict[str, Any]:
@@ -618,6 +780,7 @@ def parse_library_sources(paths: List[Path]) -> Dict[str, Any]:
         except (ValueError, OSError, csv.Error) as exc:
             errors.append({"file": str(path), "error": str(exc)})
     return make_raw_library(records, [str(p) for p in paths], errors)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Parse BibTeX, RIS, EndNote, JSON, or plain reference files.")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve original citation markers, then number by first appearance in the edited manuscript."""
+"""Resolve original citation markers, then number or format by target style without destructive rollbacks."""
 from __future__ import annotations
 
 import argparse
@@ -8,11 +8,13 @@ import json
 from pathlib import Path
 import re
 
-from format_references import apa_author_family, apa_year_labels, format_library
 from author_date import NARRATIVE, PAREN, parse_marker, source_suffixes
-from io_utils import normalize_title, write_json_atomic, write_text_lf
+from format_references import apa_author_family, apa_year_labels, format_library, is_author_year_style
+from io_utils import CJK_RE, normalize_title, write_json_atomic, write_text_lf
 
-HEADING = re.compile(r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:\d+(?:\.\d+)*[.、]?[ \t]+)?(?:references?(?: cited)?|bibliography|引用文献|参考文献(?:\s*[(（]references[)）])?)[:：]?[ \t]*$")
+HEADING = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:\d+(?:\.\d+)*[.、]?[ \t]+)?(?:references?(?: cited)?|bibliography|引用文献|参考文献(?:\s*[(（]references[)）])?)[:：]?[ \t]*$"
+)
 ENTRY = re.compile(r"(?m)^[ \t]*(?:\[(\d+)\]|(\d+)[.)、])[ \t]*(\S.*)$")
 TEX_BIB = re.compile(r"\\begin\{thebibliography\}.*?\\end\{thebibliography\}|\\bibliography\{[^}]+\}", re.S)
 NUMERIC = r"\d+(?:\s*[-–—,，;；]\s*\d+)*"
@@ -21,15 +23,16 @@ MARKER = re.compile(
     r"|(?P<key>\[(?:@|CITE:)[^\]\n]+\])"
     r"|(?P<tex>\\(?:cite(?:p|t|alp|author|year)?|parencite|textcite|autocite)\*?(?:\[[^]\n]*\]){0,2}\{(?P<ids>[^}\n]+)\})"
     rf"|(?P<super><sup>\s*(?:\[(?P<sup_br>{NUMERIC})\]|(?P<sup_num>{NUMERIC}))\s*</sup>)"
-    rf"|(?P<number>(?<![\w\\])\[(?P<numbers>{NUMERIC})\](?!\s*\())"
-    rf"|(?P<attached>(?<=[\w])\[(?P<attached_numbers>{NUMERIC})\](?!\s*\())"
+    rf"|(?P<number>(?<![\w\\])\[(?P<numbers>{NUMERIC})\](?!\s*[\(:]))"
+    rf"|(?P<attached>(?<=[\w])\[(?P<attached_numbers>{NUMERIC})\](?!\s*[\(:]))"
     rf"|(?P<author>{PAREN})|(?P<narrative>{NARRATIVE})"
 )
 DOI = re.compile(r"10\.\d{4,9}/[^\s<>]+", re.I)
+CODE_VAR_PREFIX = re.compile(r"(?:^|[^A-Za-z0-9_])(?:arr|vec|idx|mat|dp|list|buf|row|col|[a-z])$")
 
 
-def compressed(numbers):
-    runs = []
+def compressed(numbers: list[int]) -> str:
+    runs: list[list[int]] = []
     for n in sorted(set(numbers)):
         if runs and n == runs[-1][-1] + 1:
             runs[-1].append(n)
@@ -38,7 +41,7 @@ def compressed(numbers):
     return "[" + ",".join(f"{r[0]}–{r[-1]}" if len(r) >= 3 else ",".join(map(str, r)) for r in runs) + "]"
 
 
-def split_original(text):
+def split_original(text: str) -> tuple[str, str]:
     heading = HEADING.search(text)
     if not heading:
         return text, ""
@@ -48,7 +51,7 @@ def split_original(text):
     return text[:heading.start()] + text[end:], text[heading.start():end]
 
 
-def original_numbers(section, records):
+def original_numbers(section: str, records: list[dict]) -> dict[str, str]:
     candidates = defaultdict(set)
     rows = list(ENTRY.finditer(section))
     for idx, match in enumerate(rows):
@@ -56,15 +59,17 @@ def original_numbers(section, records):
         dois = {s.lower().rstrip(".,;，。") for s in DOI.findall(entry)}
         normalized = " " + normalize_title(entry) + " "
         matches = [r for r in records if r.get("doi") and r["doi"].lower() in dois]
-        if not dois:
-            matches = [r for r in records if len(normalize_title(r.get("title"))) >= 4 and
-                       " " + normalize_title(r["title"]) + " " in normalized]
+        if not matches:
+            matches = [
+                r for r in records
+                if len(normalize_title(r.get("title"))) >= 4 and " " + normalize_title(r["title"]) + " " in normalized
+            ]
         number = match.group(1) or match.group(2)
         candidates[number].add(matches[0]["cite_key"] if len(matches) == 1 else None)
     return {number: next(iter(keys)) for number, keys in candidates.items() if len(keys) == 1 and None not in keys}
 
 
-def expand_numbers(raw):
+def expand_numbers(raw: str) -> list[str]:
     numbers = []
     for group in re.split(r"[,，;；]", raw):
         ends = [int(n.strip()) for n in re.split(r"[-–—]", group)]
@@ -74,7 +79,23 @@ def expand_numbers(raw):
     return numbers
 
 
-def apply_edits(text, edits, log, issues):
+def _is_non_citation_bracket(body: str, marker: re.Match, nums: list[str], old_map: dict[str, str]) -> bool:
+    """Filter obvious non-citation brackets like [0, 1], arr[2], or [2024] when not mapped."""
+    if not nums:
+        return True
+    if any(n == "0" for n in nums):
+        return True
+    if all(n not in old_map for n in nums):
+        if len(nums) == 1 and re.fullmatch(r"(?:18|19|20)\d{2}", nums[0]):
+            return True
+        if marker["attached"]:
+            prefix = body[max(0, marker.start() - 24):marker.start()]
+            if CODE_VAR_PREFIX.search(prefix):
+                return True
+    return False
+
+
+def apply_edits(text: str, edits: list[dict], log: list[dict], issues: list[dict]) -> str:
     """Anchored edits must identify one source span. Ambiguous spans stay visible."""
     for edit in edits:
         if not isinstance(edit, dict):
@@ -85,8 +106,10 @@ def apply_edits(text, edits, log, issues):
         if not isinstance(phrase, str) or not phrase.strip() or not isinstance(keys, list) or not keys:
             issues.append({"reason": "invalid_edit", "target_phrase": phrase})
             continue
-        matches = [m for m in re.finditer(re.escape(phrase), text)
-                   if edit.get("line") is None or text.count("\n", 0, m.start()) + 1 == edit["line"]]
+        matches = [
+            m for m in re.finditer(re.escape(phrase), text)
+            if edit.get("line") is None or text.count("\n", 0, m.start()) + 1 == edit["line"]
+        ]
         if len(matches) != 1:
             issues.append({"reason": "nonunique_or_missing_anchor", "target_phrase": phrase, "matches": len(matches)})
             continue
@@ -97,33 +120,51 @@ def apply_edits(text, edits, log, issues):
             issues.append({"reason": "existing_marker_at_insertion", "target_phrase": phrase})
             continue
         text = text[:m.start()] + replacement + text[m.end():]
-        log.append({"action": "marker_replaced" if edit.get("replace_marker") else "claim_inserted",
-                    "from": phrase, "to": replacement, "line": text.count("\n", 0, m.start()) + 1})
+        log.append({
+            "action": "marker_replaced" if edit.get("replace_marker") else "claim_inserted",
+            "from": phrase,
+            "to": replacement,
+            "line": text.count("\n", 0, m.start()) + 1,
+        })
     return text
 
 
-def author_label(rec, labels):
-    names = [apa_author_family(a) for a in rec["authors"] if a.strip()]
+def author_label(rec: dict, labels: dict[str, str], *, style: str = "apa7") -> str:
+    names = [apa_author_family(a) for a in rec.get("authors", []) if a.strip()]
     if not names:
         title = " ".join((rec.get("title") or "Untitled").split()[:6])
         name = f"“{title}”"
     else:
         name = names[0]
+    has_cjk = any(CJK_RE.search(n) for n in names)
     if len(names) == 2:
-        name = " & ".join(names)
-    if len(names) > 2:
-        name += " et al."
+        sep = "和" if (has_cjk and style == "gbt7714_ay") else " & " if style in ("apa7", "harvard") else " and "
+        name = sep.join(names)
+    elif len(names) > 2:
+        name += "等" if (has_cjk and style == "gbt7714_ay") else " et al."
+    if style == "chicago":
+        return name + " " + labels[rec["cite_key"]]
     return name + ", " + labels[rec["cite_key"]]
 
 
-def context_at(body, start, end):
+def context_at(body: str, start: int, end: int) -> str:
     left = list(re.finditer(r"\n|[。！？]|(?<=[a-z0-9])\.(?=\s+[A-Z])", body[:start]))
     right = re.search(r"\n|[。！？]|(?<=[a-z0-9\]])\.(?=\s|$)", body[end:])
     return body[left[-1].end() if left else 0:end + right.end() if right else len(body)].strip()
 
 
-def sync_manuscript(manuscript_text, canonical_library, *, style="gbt7714", is_latex=False,
-                    insert_claims=None, original_number_map=None, text_edits=None, non_citations=None):
+def sync_manuscript(
+    manuscript_text: str,
+    canonical_library: dict,
+    *,
+    style: str = "gbt7714",
+    is_latex: bool = False,
+    insert_claims: list | None = None,
+    original_number_map: dict | None = None,
+    text_edits: list | None = None,
+    non_citations: list | None = None,
+    allow_partial_sync: bool = True,
+) -> dict:
     manuscript_text = manuscript_text.replace("\r\n", "\n").replace("\r", "\n")
     records = canonical_library.get("records", [])
     aliases = defaultdict(list)
@@ -147,10 +188,15 @@ def sync_manuscript(manuscript_text, canonical_library, *, style="gbt7714", is_l
             issues.append({"reason": "unanchored_text_edit", "before": before})
             continue
         body = body.replace(before, after, 1)
-        changes.append({"action": "reviewed_text_edit", "from": before, "to": after, "reason": edit["reason"],
-                        "source": edit.get("source")})
+        changes.append({
+            "action": "reviewed_text_edit",
+            "from": before,
+            "to": after,
+            "reason": edit["reason"],
+            "source": edit.get("source"),
+        })
     body = apply_edits(body, insert_claims or [], changes, issues)
-    order = {}
+    order: dict[str, int] = {}
     replacements = []
     retained = []
     unsafe_number = False
@@ -158,12 +204,11 @@ def sync_manuscript(manuscript_text, canonical_library, *, style="gbt7714", is_l
     for marker in MARKER.finditer(body):
         if marker["literal"]:
             continue
-        # Markdown link destinations, TeX optional dimensions and code are not citations.
         line = body.count("\n", 0, marker.start()) + 1
         context = context_at(body, marker.start(), marker.end())
         if any(line == ln and marker[0] == token and quote and quote in context for ln, token, quote in protected):
             continue
-        locators = []
+        locators: list[str | None] = []
         if marker["key"]:
             keys = re.split(r"\s*[,;]\s*", re.sub(r"^\[(?:CITE:)?|]$", "", marker[0]).replace("@", ""))
         elif marker["tex"]:
@@ -172,16 +217,28 @@ def sync_manuscript(manuscript_text, canonical_library, *, style="gbt7714", is_l
             keys, locators = parse_marker(marker, records, year_suffixes)
         else:
             nums = expand_numbers(marker["numbers"] or marker["attached_numbers"] or marker["sup_br"] or marker["sup_num"])
+            if not marker["super"] and _is_non_citation_bracket(body, marker, nums, old_map):
+                continue
             keys = [old_map.get(n) for n in nums]
         if not keys or any(len(aliases.get(k, [])) != 1 for k in keys):
             if marker["number"] or marker["attached"] or marker["super"]:
                 unsafe_number = True
             if keys and any(len(aliases.get(k, [])) == 1 for k in keys):
                 resolved = list(dict.fromkeys(aliases[k][0] for k in keys if len(aliases.get(k, [])) == 1))
-                retained.append({"line": line, "original_tag": marker[0], "context_sentence": context,
-                                 "cite_keys": resolved, "resolution": "some_keys_resolved"})
-            issues.append({"line": line, "original_tag": marker[0], "reason": "unmapped_or_ambiguous",
-                           "raw_keys": keys, "context": context})
+                retained.append({
+                    "line": line,
+                    "original_tag": marker[0],
+                    "context_sentence": context,
+                    "cite_keys": resolved,
+                    "resolution": "some_keys_resolved",
+                })
+            issues.append({
+                "line": line,
+                "original_tag": marker[0],
+                "reason": "unmapped_or_ambiguous",
+                "raw_keys": keys,
+                "context": context,
+            })
             continue
         canonical_keys = [aliases[k][0] for k in keys]
         if locators:
@@ -194,8 +251,10 @@ def sync_manuscript(manuscript_text, canonical_library, *, style="gbt7714", is_l
         for k in keys:
             order.setdefault(k, len(order) + 1)
         replacements.append((marker, keys, line, context, locators))
+
     cited = [by_key[k] for k in order]
-    labels = apa_year_labels(cited) if style == "apa7" else {}
+    ay_style = is_author_year_style(style)
+    labels = apa_year_labels(cited) if ay_style else {}
     parts, last = [], 0
     for m, keys, line, context, locators in replacements:
         nums = [order[k] for k in keys]
@@ -204,34 +263,45 @@ def sync_manuscript(manuscript_text, canonical_library, *, style="gbt7714", is_l
             if is_latex:
                 opt = "[" + locators[0] + "]" if locator else ""
                 new = m["narr_names"] + " ~\\cite" + opt + "{" + keys[0] + "}"
-            elif style == "apa7":
+            elif ay_style:
                 new = m["narr_names"] + " (" + labels[keys[0]] + locator + ")"
             else:
-                new = m["narr_names"] + " [" + str(nums[0]) + locator + "]"
+                tag = "[" + str(nums[0]) + locator + "]"
+                new = m["narr_names"] + " " + (f"<sup>{tag}</sup>" if style in ("nature", "acs") else tag)
         elif is_latex and m["author"] and any(locators):
-            new = "; ".join("\\cite" + ("[" + loc + "]" if loc else "") + "{" + key + "}"
-                            for key, loc in zip(keys, locators))
+            new = "; ".join("\\cite" + ("[" + loc + "]" if loc else "") + "{" + key + "}" for key, loc in zip(keys, locators))
         elif is_latex:
-            new = (m[0][:m.start("ids") - m.start()] + ",".join(keys) + "}"
-                   if m["tex"] else "\\cite{" + ",".join(keys) + "}")
-        elif style == "apa7":
+            new = m[0][:m.start("ids") - m.start()] + ",".join(keys) + "}" if m["tex"] else "\\cite{" + ",".join(keys) + "}"
+        elif ay_style:
             lookup = dict(zip(keys, locators))
-            new = "(" + "; ".join(author_label(by_key[k], labels) + (", " + lookup[k] if lookup.get(k) else "")
-                                   for k in sorted(keys, key=lambda k: author_label(by_key[k], labels))) + ")"
+            new = "(" + "; ".join(
+                author_label(by_key[k], labels, style=style) + (", " + lookup[k] if lookup.get(k) else "")
+                for k in sorted(keys, key=lambda k: author_label(by_key[k], labels, style=style))
+            ) + ")"
+        elif style == "footnote":
+            new = "".join(f"[^{n}]" for n in nums)
         else:
-            new = ("[" + "; ".join(str(n) + (", " + loc if loc else "") for n, loc in zip(nums, locators)) + "]"
-                   if any(locators) else compressed(nums))
-            if m["super"]:
+            new = (
+                "[" + "; ".join(str(n) + (", " + loc if loc else "") for n, loc in zip(nums, locators)) + "]"
+                if any(locators) else compressed(nums)
+            )
+            if m["super"] or style in ("nature", "acs"):
                 new = "<sup>" + new + "</sup>"
         parts.extend([body[last:m.start()], new])
         last = m.end()
-        occurrences.append({"line": line, "original_tag": m[0], "rendered_tag": new, "cite_keys": keys,
-                            "assigned_numbers": nums, "context_sentence": context})
+        occurrences.append({
+            "line": line,
+            "original_tag": m[0],
+            "rendered_tag": new,
+            "cite_keys": keys,
+            "assigned_numbers": nums,
+            "context_sentence": context,
+        })
         if m[0] != new:
             changes.append({"action": "citation_synced", "line": line, "from": m[0], "to": new, "keys": keys})
     edited = "".join(parts) + body[last:]
     bibliography = format_library(cited, "bibtex" if is_latex else style)
-    if is_latex and cited and not issues:
+    if is_latex and cited and (allow_partial_sync or not issues):
         command = r"\bibliography{references_synced}"
         if re.search(r"\\(?:usepackage(?:\[[^]]*\])?\{biblatex\}|addbibresource\{)", edited):
             if re.search(r"\\addbibresource\{[^}]+\}", edited):
@@ -240,55 +310,53 @@ def sync_manuscript(manuscript_text, canonical_library, *, style="gbt7714", is_l
                 edited = edited.replace(r"\begin{document}", "\\addbibresource{references_synced.bib}\n\\begin{document}", 1)
             command = r"\printbibliography"
         elif r"\bibliographystyle{" not in edited:
-            command = "\\bibliographystyle{" + ("apalike" if style == "apa7" else "unsrt") + "}\n" + command
+            command = "\\bibliographystyle{" + ("apalike" if ay_style else "unsrt") + "}\n" + command
         if TEX_BIB.search(edited):
             edited = TEX_BIB.sub(lambda _: command, edited, count=1)
         elif r"\printbibliography" not in edited:
             at = edited.find(r"\end{document}")
             at = len(edited) if at < 0 else at
             edited = edited[:at] + command + "\n" + edited[at:]
-    elif not is_latex and ((old_section and issues) or unsafe_number):
-        # Original numbering cannot safely coexist with newly assigned numbers.
+    elif not is_latex and not allow_partial_sync and ((old_section and issues) or unsafe_number):
         edited = manuscript_text
         changes = [{"action": "review_required", "reason": "original bibliography and body retained together"}]
-        if text_edits or insert_claims:
-            # Edits were rolled back. Audit what the preserved manuscript actually contains.
-            original = sync_manuscript(manuscript_text, canonical_library, style=style,
-                                       original_number_map=original_number_map, non_citations=non_citations)
-            original_map = original["citation_map"]
-            retained = original_map["retained_original_occurrences"] or [
-                {**{k: item[k] for k in ("line", "original_tag", "context_sentence", "cite_keys")},
-                 "resolution": "matched_source"} for item in original_map["in_text_occurrences"]]
-        else:
-            retained.extend({**{k: item[k] for k in ("line", "original_tag", "context_sentence", "cite_keys")},
-                             "resolution": "matched_source"} for item in occurrences)
-            if old_section:
-                split_line = manuscript_text[:manuscript_text.index(old_section)].count("\n") + 1
-                skipped_lines = old_section.count("\n")
-                for item in retained:
-                    if item["line"] >= split_line:
-                        item["line"] += skipped_lines
+        retained.extend(
+            {**{k: item[k] for k in ("line", "original_tag", "context_sentence", "cite_keys")}, "resolution": "matched_source"}
+            for item in occurrences
+        )
         occurrences, cited, order, bibliography = [], [], {}, old_section
     elif not is_latex and cited:
         title = "## 参考文献" if re.search(r"[\u3400-\u9fff]", edited) else "## References"
         edited = edited.rstrip() + "\n\n" + title + "\n\n" + bibliography
     elif not cited and old_section:
         edited = manuscript_text
-    if is_latex and occurrences:
-        # Bibliography commands can insert lines into the preamble. Track final positions separately.
+
+    if occurrences:
         search_pos = 0
         for occ in occurrences:
             found = edited.find(occ["rendered_tag"], search_pos)
             if found >= 0:
                 occ["edited_line"] = edited.count("\n", 0, found) + 1
                 search_pos = found + len(occ["rendered_tag"])
-    citation_map = {"schema_version": "writing-04-citation-map/v2", "style": style, "is_latex": is_latex,
-                    "cited_count": len(cited), "original_number_map": old_map,
-                    "cited_order": [{"number": n, "cite_key": k, "ref_id": by_key[k]["ref_id"]} for k, n in order.items()],
-                    "in_text_occurrences": occurrences, "unresolved_keys": issues,
-                    "retained_original_occurrences": sorted(retained, key=lambda item: item["line"])}
-    return {"synced_manuscript": edited, "formatted_bibliography": bibliography, "citation_map": citation_map,
-            "change_log": changes, "cited_records": cited}
+
+    citation_map = {
+        "schema_version": "writing-04-citation-map/v2",
+        "style": style,
+        "is_latex": is_latex,
+        "cited_count": len(cited),
+        "original_number_map": old_map,
+        "cited_order": [{"number": n, "cite_key": k, "ref_id": by_key[k]["ref_id"]} for k, n in order.items()],
+        "in_text_occurrences": occurrences,
+        "unresolved_keys": issues,
+        "retained_original_occurrences": sorted(retained, key=lambda item: item["line"]),
+    }
+    return {
+        "synced_manuscript": edited,
+        "formatted_bibliography": bibliography,
+        "citation_map": citation_map,
+        "change_log": changes,
+        "cited_records": cited,
+    }
 
 
 def main():
@@ -299,9 +367,13 @@ def main():
     p.add_argument("--insert-map", type=Path)
     args = p.parse_args()
     edits = json.loads(args.insert_map.read_text(encoding="utf-8")) if args.insert_map else []
-    res = sync_manuscript(args.manuscript.read_text(encoding="utf-8"), json.loads(args.lib.read_text(encoding="utf-8")),
-                          style=args.style, is_latex=args.manuscript.suffix == ".tex",
-                          insert_claims=edits.get("insert_claims", []) if isinstance(edits, dict) else edits)
+    res = sync_manuscript(
+        args.manuscript.read_text(encoding="utf-8"),
+        json.loads(args.lib.read_text(encoding="utf-8")),
+        style=args.style,
+        is_latex=args.manuscript.suffix == ".tex",
+        insert_claims=edits.get("insert_claims", []) if isinstance(edits, dict) else edits,
+    )
     write_text_lf(args.out_manuscript, res["synced_manuscript"])
     write_text_lf(args.out_bib, res["formatted_bibliography"])
     write_json_atomic(args.out_map, res["citation_map"])

@@ -1,7 +1,7 @@
 version: "1.0"
 styles:
   gbt7714:
-    name: "GB/T 7714-2015"
+    name: "GB/T 7714-2015 (Sequential Numeric)"
     mode: "numeric"
     max_authors_before_etal: 3
     zh_etal: "等"
@@ -15,9 +15,16 @@ styles:
       thesis: "D"
       phdthesis: "D"
       mastersthesis: "D"
+      report: "R"
+      standard: "S"
+      patent: "P"
       preprint: "EB/OL"
       electronic: "EB/OL"
       misc: "Z"
+  gbt7714_ay:
+    name: "GB/T 7714-2015 (Author-Year)"
+    mode: "author_year"
+    max_authors_before_etal: 3
   apa7:
     name: "APA 7th Edition"
     mode: "author_year"
@@ -28,3 +35,32 @@ styles:
     mode: "numeric"
     max_authors_before_etal: 6
     en_etal: "et al."
+  nature:
+    name: "Nature Portfolio"
+    mode: "numeric_superscript"
+    max_authors_before_etal: 5
+  vancouver:
+    name: "Vancouver (ICMJE)"
+    mode: "numeric"
+    max_authors_before_etal: 6
+  acs:
+    name: "American Chemical Society"
+    mode: "numeric_superscript"
+    max_authors_before_etal: 10
+  chicago:
+    name: "Chicago Manual of Style (Author-Date)"
+    mode: "author_year"
+    max_authors_in_text: 3
+  harvard:
+    name: "Harvard Author-Date"
+    mode: "author_year"
+    max_authors_in_text: 2
+  footnote:
+    name: "Chicago/Academic Footnotes"
+    mode: "footnote"
+  bibtex:
+    name: "BibTeX"
+    mode: "latex_key"
+  ris:
+    name: "RIS"
+    mode: "export"

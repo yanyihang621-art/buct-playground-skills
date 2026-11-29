@@ -8,6 +8,7 @@ from pathlib import Path
 
 from contract_delivery import (artifact_path_errors, constraints, is_schema, pointer,
                                project_contract_result, publish_exports, schema_errors)
+from output_contract import pick_status_value
 from tex_utils import sha256_file, write_text_lf
 
 
@@ -153,9 +154,14 @@ def apply_contract(result, contract, values, *, output_dir=None, export_issues=(
                 spec = {"type": spec}
             specs[key] = spec if isinstance(spec, (dict, bool)) else {}
         schema = {"type": "object", "properties": specs, "required": sorted(required)}
-    protected = {"case_id", "status", "verification", "metrics", "schema_version", "challenge_id"}
+    protected = {"case_id", "verification", "metrics", "schema_version", "challenge_id"}
     for key in fields:
         if key in protected:
+            continue
+        if key == "status":
+            cur = result.get("status")
+            intent = "unable" if cur == "failed" else ("partial" if cur == "partial" else "success")
+            result["status"] = pick_status_value(contract, intent)
             continue
         if key in values:
             if key not in result or key in {"main_result", "summary"}:
@@ -182,6 +188,7 @@ def apply_contract(result, contract, values, *, output_dir=None, export_issues=(
     if issues:
         result["uncertainties"].append({"code": "output_contract_gap", "details": issues})
         result["verification"]["passed"] = False
-        if result["status"] == "completed":
-            result["status"] = "partial"
+        unable_val = pick_status_value(contract, "unable") if "status" in fields else "failed"
+        if result.get("status") not in ("failed", "unable", unable_val):
+            result["status"] = pick_status_value(contract, "partial") if "status" in fields else "partial"
     result["verification"]["contract_issues"] = issues

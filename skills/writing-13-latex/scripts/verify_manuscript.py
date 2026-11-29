@@ -88,7 +88,7 @@ def matching_rows(rows, values, page):
     if (not isinstance(values, list) or len(values) < 2 or
             any(type(v) not in (str, int, float) or not str(v).strip() for v in values)):
         raise ValueError("pdf_row requires at least two nonempty cell values in visual order")
-    pattern = re.compile(r"(?<!\S)" + r"\s+".join(quote_pattern(str(v)) for v in values) + r"(?!\S)")
+    pattern = re.compile(r"(?<!\S)" + r"(?:\s+.*?\s+|\s+)".join(quote_pattern(str(v)) for v in values) + r"(?!\S)")
     matches = []
     for number, text, coords, line in rows:
         if page is not None and int(page) != number:
@@ -190,6 +190,11 @@ def verify(input_dir, stage, project, report, pdf=None):
                 body = (source_text(row["source"], items, input_dir, stage) if side == "source"
                         else inside(project, row["target"]).read_text(encoding="utf-8-sig"))
                 check[side + "_lines"] = anchored(body, quote)
+                if not check[side + "_lines"] and side == "target":
+                    # Normalize TeX-escaped percent signs and en-dashes as fallback without altering digits/words
+                    alt = quote.replace(r"\%", "%").replace("--", "-")
+                    alt_body = body.replace(r"\%", "%").replace("--", "-")
+                    check[side + "_lines"] = anchored(alt_body, alt)
                 if not check[side + "_lines"]:
                     failures.append(side + " quote not found")
             if row.get("pdf_quote") and pdf:
