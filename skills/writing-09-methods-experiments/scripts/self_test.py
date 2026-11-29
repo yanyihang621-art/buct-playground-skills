@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test suite for writing-09-methods-experiments v6."""
+"""Self-test suite for writing-09-methods-experiments v7."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from doc_io import write_json_atomic, write_text_lf
 from finalize import run_finalize
-from pdf_utils import write_json_atomic, write_text_lf
 from prepare import run_prepare
 
 
@@ -65,6 +65,7 @@ def _run_case(base: Path, name: str, files: dict, case_obj: dict, draft_txt: str
         "skeleton": skel,
         "result": _read_json(out_d / "result.json"),
         "validation": _read_json(wk_d / "validation_report.json"),
+        "qa": _read_json(out_d / "qa_report.json") if (out_d / "qa_report.json").is_file() else {},
         "matrix": _read_json(wk_d / "parameter_matrix.json"),
         "out": out_d,
         "work": wk_d,
@@ -120,8 +121,8 @@ def test_2_same_tier_conflict_detection(base: Path):
         "Runs used run_a batch_size = 32 and run_b batch_size = 64.\n"
     )
     res = _run_case(base, "t2_conf", files, {"case_id": "t2_conf"}, draft_txt=draft)
-    assert any(c["parameter"] == "learning_rate" for c in res["matrix"]["conflicts"]), "Expected same-tier conflict between main.yaml and alt.yaml"
-    assert not any("batch_size" in c["parameter"] for c in res["matrix"]["conflicts"]), "Scoped run_a/run_b should stay separate"
+    assert any(c["parameter"] == "learning_rate" for c in res["matrix"]["conflicts"])
+    assert not any("batch_size" in c["parameter"] for c in res["matrix"]["conflicts"])
     assert res["rc"] == 0, res["validation"]
     return {"passed": True, "conflicts": len(res["matrix"]["conflicts"])}
 
@@ -178,7 +179,6 @@ def test_5_twocol_pdf_and_quote_relocation(base: Path):
     doc.close()
 
     draft = "# Experiments\n\nAt 1M iterations our model achieves MSE 0.277 versus 0.298 baseline.\n"
-    # Deliberately pass a wrong anchor 'wrong_anc' to verify IndexStore relocation!
     ledger = {
         "claim_evidence": [{
             "claim": "1M iterations MSE = 0.277",
@@ -294,6 +294,92 @@ def test_9_empty_unable_graceful(base: Path):
     return {"passed": True}
 
 
+def test_10_lu2026_mode1_and_mode3_seed_overclaim(base: Path):
+    files = {
+        "logs/run.log": "seed=42\nRuntimeError: CUDA out of memory in ablation_full.\nacc=90.0 ± 0.0\n",
+    }
+    # Bad: claims 5 random seeds when only seed=42 observed, and cites crashed ablation_full cleanly
+    bad_draft = (
+        "# Experiments\n\nWe trained across 5 random seeds and ablation_full achieved 90.0% accuracy cleanly.\n"
+    )
+    bad_ledger = {
+        "planned_vs_executed": [{"experiment": "ablation_full", "executed": True, "exit_status": "crashed"}],
+    }
+    r_bad = _run_case(base, "t10_bad", files, {"case_id": "t10"}, draft_txt=bad_draft, ledger_obj=bad_ledger)
+    reasons = {m.get("reason") for m in r_bad["validation"]["must_fix"]}
+    assert "seed_count_overclaimed" in reasons, reasons
+    assert "crashed_run_cited_as_clean" in reasons, reasons
+
+    # Good: honest single seed disclosure + notes zero-variance / crash warnings without blocking
+    good_draft = (
+        "# Experiments\n\nOnly a single random seed (42) was run; ablation_full crashed due to CUDA out of memory. "
+        "Reported accuracy was 90.0% ± 0.0, requiring author confirmation of variance.\n"
+    )
+    r_ok = _run_case(base, "t10_ok", files, {"case_id": "t10"}, draft_txt=good_draft, ledger_obj=bad_ledger)
+    assert r_ok["rc"] == 0, r_ok["validation"]
+    warn_reasons = {w.get("reason") for w in r_ok["qa"].get("warnings", [])}
+    assert "mode1_suspicious_zero_variance" in warn_reasons
+    assert "mode1_run_error_signal" in warn_reasons
+    return {"passed": True}
+
+
+def test_11_lu2026_mode6_unexecuted_and_antileakage(base: Path):
+    files = {
+        "protocol.md": "# Study Design\nexp_cross_site is planned for phase 2 (not yet executed).\n",
+    }
+    case = {
+        "case_id": "t11",
+        "planned_vs_executed": [{"experiment": "exp_cross_site", "executed": False, "skip_reason": "awaiting ethics approval"}],
+    }
+    # Bad: writes unexecuted exp_cross_site in past tense as executed
+    r_bad = _run_case(
+        base, "t11_bad", files, case,
+        draft_txt="# Methods\n\nIn our experiments, exp_cross_site was executed and outperformed baseline by 4%.\n",
+    )
+    assert r_bad["rc"] == 1 and any(m.get("reason") == "unexecuted_experiment_claimed_as_run" for m in r_bad["validation"]["must_fix"])
+
+    # Good: planned voice passes cleanly even when Mixup triggers advisory Anti-Leakage warning
+    r_good = _run_case(
+        base, "t11_good", files, case,
+        draft_txt="# Methods\n\nThe exp_cross_site validation is planned pending ethics approval. Consider Mixup.\n",
+    )
+    assert r_good["rc"] == 0, r_good["validation"]
+    assert any(w.get("reason") == "mode6_undocumented_procedure_hint" for w in r_good["qa"].get("warnings", []))
+    return {"passed": True}
+
+
+def test_12_negative_results_and_alignment_verdicts(base: Path):
+    files = {"metrics.csv": "group,split,acc\nbaseline,test,0.80\naux_loss,test,0.79\n"}
+    case = {
+        "case_id": "t12",
+        "negative_results": [{"arm": "aux_loss", "finding": "no significant improvement over baseline (p = 0.41)"}],
+    }
+    # Contradicting negative result must block
+    r_neg_bad = _run_case(
+        base, "t12_neg_bad", files, case,
+        draft_txt="# Experiments\n\nAdding aux_loss significantly improved accuracy over baseline.\n",
+    )
+    assert r_neg_bad["rc"] == 1 and any(m.get("reason") == "negative_result_contradicted" for m in r_neg_bad["validation"]["must_fix"])
+
+    # OVERSTATED verdict in experiment_alignment must block
+    r_ov = _run_case(
+        base, "t12_ov", files, case,
+        draft_txt="# Experiments\n\nHowever, aux_loss showed no significant difference (p = 0.41).\n",
+        ledger_obj={"experiment_alignment": [{"experiment_id": "exp_1", "claim_text": "beats all", "alignment_verdict": "OVERSTATED"}]},
+    )
+    assert r_ov["rc"] == 1 and any(m.get("reason") == "experiment_alignment_failed" for m in r_ov["validation"]["must_fix"])
+
+    # Disclosing negative result + PROVENANCE_INSUFFICIENT verdict stays non-blocking success
+    r_ok = _run_case(
+        base, "t12_ok", files, case,
+        draft_txt="# Experiments\n\nThe aux_loss arm yielded no significant improvement (p = 0.41) compared with baseline (0.80 vs 0.79).\n",
+        ledger_obj={"experiment_alignment": [{"experiment_id": "exp_1", "claim_text": "aux_loss null", "alignment_verdict": "PROVENANCE_INSUFFICIENT"}]},
+    )
+    assert r_ok["rc"] == 0, r_ok["validation"]
+    assert r_ok["result"]["status"] in ("completed", "success")
+    return {"passed": True}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", default=None)
@@ -317,6 +403,9 @@ def main() -> int:
         ("test_7_closed_and_open_contracts", test_7_closed_and_open_contracts),
         ("test_8_docx_export", test_8_docx_export),
         ("test_9_empty_unable_graceful", test_9_empty_unable_graceful),
+        ("test_10_lu2026_mode1_and_mode3_seed_overclaim", test_10_lu2026_mode1_and_mode3_seed_overclaim),
+        ("test_11_lu2026_mode6_unexecuted_and_antileakage", test_11_lu2026_mode6_unexecuted_and_antileakage),
+        ("test_12_negative_results_and_alignment_verdicts", test_12_negative_results_and_alignment_verdicts),
     ]
     report = {"all_passed": True, "tests": {}}
     for name, fn in tests:

@@ -15,16 +15,18 @@ SKILL_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from doc_io import write_json_atomic, write_text_lf
 from exp_ingest import export_readers_and_index, ingest_experiment_materials
 from output_contract import build_skeleton, format_contract_tree, is_closed_contract, pick_status_value
 from param_matrix import (
     reconcile_parameters,
     render_parameter_matrix_md,
+    render_provenance_scan_md,
     render_repro_gap_md,
     render_run_metrics_md,
+    scan_failure_modes_and_provenance,
     scan_repro_gaps,
 )
-from pdf_utils import write_json_atomic, write_text_lf
 
 _SKIP_BRIEF_KEYS = {"case_id", "output_contract", "expected_output", "schema"}
 
@@ -69,6 +71,7 @@ def _build_case_brief(
     ingested: dict,
     matrix: dict,
     repro_checks: dict,
+    prov_scan: dict,
     task_mode: str,
     language: str,
     work_dir: Path,
@@ -117,9 +120,11 @@ def _build_case_brief(
         "",
         render_parameter_matrix_md(matrix, is_zh=(language == "zh")),
         "",
-        render_run_metrics_md(ingested.get("run_observations", [])),
+        render_run_metrics_md(ingested.get("run_observations", []), max_rows=30),
         "",
         render_repro_gap_md(repro_checks, ingested),
+        "",
+        render_provenance_scan_md(prov_scan, is_zh=(language == "zh")),
     ])
     return "\n".join(lines).rstrip() + "\n"
 
@@ -149,6 +154,7 @@ def run_prepare(
     index_entries = export_readers_and_index(ingested, work_dir)
     matrix = reconcile_parameters(ingested.get("param_observations", []))
     repro_checks = scan_repro_gaps(ingested, matrix)
+    prov_scan = scan_failure_modes_and_provenance(ingested, matrix, case_data)
 
     task_md = (case_path.parent / "task.md") if case_path.is_file() else (input_dir / "task.md")
     if not task_md.is_file() and (input_dir / "task.md").is_file():
@@ -163,6 +169,7 @@ def run_prepare(
     write_json_atomic(work_dir / "parameter_matrix.json", matrix)
     write_json_atomic(work_dir / "run_metrics.json", ingested.get("run_observations", []))
     write_json_atomic(work_dir / "repro_gap_scan.json", repro_checks)
+    write_json_atomic(work_dir / "provenance_scan.json", prov_scan)
     write_text_lf(work_dir / "parameter_matrix.md", render_parameter_matrix_md(matrix, is_zh=(language == "zh")))
     write_text_lf(work_dir / "run_metrics.md", render_run_metrics_md(ingested.get("run_observations", [])))
     write_text_lf(work_dir / "repro_gap_scan.md", render_repro_gap_md(repro_checks, ingested))
@@ -204,7 +211,7 @@ def run_prepare(
         write_text_lf(work_dir / "ledger_template.json", tmpl_src.read_text(encoding="utf-8"))
 
     brief = _build_case_brief(
-        case_id, case_data, task_md, contract, ingested, matrix, repro_checks, task_mode, language, work_dir
+        case_id, case_data, task_md, contract, ingested, matrix, repro_checks, prov_scan, task_mode, language, work_dir
     )
     brief_path = work_dir / "case_brief.md"
     write_text_lf(brief_path, brief)

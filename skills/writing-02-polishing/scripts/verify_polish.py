@@ -13,8 +13,11 @@ from typing import Any
 
 from text_utils import (
     edit_similarity,
+    extract_citation_tokens,
+    extract_numeric_tokens,
     extract_protected_tokens,
     fact_key,
+    fold_text,
     is_numeric_token,
     load_style_profiles,
     write_json_atomic,
@@ -33,7 +36,6 @@ GENERIC_REASON = {
     "润色", "优化", "改善表述", "agent 学术语域与句法微调",
 }
 
-# Non-negating idioms/compounds stripped before checking polarity flips
 _ZH_NON_NEG = re.compile(
     r"不仅如此|不仅|不但|不只|不止|不同|不断|不少|不难|不妨|不必|不可避免|"
     r"不失为|不乏|不尽相同|无疑|无论|无需|无须|不言而喻|众所周知|毋庸置疑"
@@ -61,6 +63,17 @@ QUANT_BOUND_PATTERNS = {
     "decrease": re.compile(r"\b(?:decreas(?:e[ds]?|ing)|lower(?:ed)?|fell|fall[sn]?|reduc(?:e[ds]?|tion)|declined)\b|降低|降至|减少|低于", re.I),
 }
 
+# 6-rung bidirectional epistemic/causal claim-strength ladder
+_LADDER_RUNGS: tuple[tuple[int, re.Pattern[str]], ...] = (
+    (1, re.compile(r"\b(?:is consistent with|(?:may|might|could)\s+suggest|tentative(?:ly)?|preliminar(?:y|ily))\b|可能提示|初步表明", re.I)),
+    (2, re.compile(r"\b(?:is|are|was|were)?\s*(?:associat(?:ed|es|ion)\s+with|relat(?:ed|es)\s+to|correlat(?:ed|es|ion)\s+with|coincid(?:ed|es)\s+with|accompanied by|linked to)\b|相关|关联|伴随", re.I)),
+    (3, re.compile(r"\b(?:predicts?|predicted|predictive of)\b|预测|预示", re.I)),
+    (4, re.compile(r"\b(?:contribut(?:es?|ed)\s+to)\b|有助于|促进", re.I)),
+    (5, re.compile(r"\b(?:affects?|affected|influences?|influenced|leads?\s+to|led\s+to|shapes?|shaped|drives?|drove)\b|影响|导致|驱动", re.I)),
+    (6, re.compile(r"\b(?:caus(?:es?|ed)|determin(?:es?|ed)|prov(?:es?|ed|en)|demonstrates?\s+that|establishes?\s+that|definitively|undoubtedly|certainly)\b|引起|诱发|决定|归因于|证明|毫无疑问|必然", re.I)),
+)
+_MODAL_HEDGE_RE = re.compile(r"\b(?:may|might|could)\b|可能|或许|也许", re.I)
+
 CERTAINTY = {
     "tentative": re.compile(
         r"\b(?:may|might|could|possibly|potentially|perhaps|likely|probab(?:ly|le)|"
@@ -85,7 +98,59 @@ CERTAINTY = {
     ),
 }
 
+# 3-category protected hedging phrases (drop changes truth conditions / disclosures)
+PROTECTED_HEDGES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("epistemic", re.compile(
+        r"\b(?:preliminary|exploratory|tentative(?:ly)?|in (?:our|this) sample|for this cohort|under the conditions tested)\b|"
+        r"初步|探索性|在本样本中|在本队列中",
+        re.I,
+    )),
+    ("reflexivity", re.compile(
+        r"\b(?:from a former [^.;,]{2,40} perspective|served on the [^.;,]{2,50}|as participants? in (?:the )?[^.;,]{2,40})\b|"
+        r"以.{1,15}(?:身份|视角)|研究者立场",
+        re.I,
+    )),
+    ("temporal", re.compile(
+        r"\b(?:between (?:19|20)\d{2} and (?:19|20)\d{2}|(?:19|20)\d{2}\s*[–-]\s*(?:19|20)\d{2}|"
+        r"during (?:their|his|her|its) [^.;,]{2,35} in (?:19|20)\d{2}|former (?:chair|director|evaluator|member|minister|official))\b|"
+        r"(?:19|20)\d{2}\s*[至—-]\s*(?:19|20)\d{2}\s*年",
+        re.I,
+    )),
+)
+
 CLAUSES = re.compile(r"\s*\b(?:but|whereas|however|although)\b\s*|[;；]|然而|但是|而非", re.I)
+
+VAGUE_WORDS_25 = (
+    "delve", "tapestry", "landscape", "pivotal", "crucial", "foster", "showcase", "testament",
+    "navigate", "leverage", "realm", "embark", "underscore", "multifaceted", "nuanced",
+    "comprehensive", "robust", "intricate", "cornerstone", "paradigm", "synergy", "holistic",
+    "streamline", "cutting-edge", "groundbreaking",
+)
+_VAGUE_WORD_RE = re.compile(r"\b(" + "|".join(re.escape(w) for w in VAGUE_WORDS_25) + r")\b", re.I)
+_DISCIPLINE_EXEMPT_CTX = {
+    "robust": re.compile(r"estimator|regression|standard error|statistic|optimiz|control|pca|m-estimator|loss|bound", re.I),
+    "landscape": re.compile(r"ecolog|geograph|habitat|forest|loss|energy|fitness|adaptive|urban|soil|watershed", re.I),
+    "paradigm": re.compile(r"paradigm shift|experimental paradigm|cognitive paradigm", re.I),
+    "navigate": re.compile(r"wayfinding|spatial|robot|autonomous|maze|gps|aerial|map", re.I),
+}
+_THROAT_CLEARERS_RE = re.compile(
+    r"\b(?:in the realm of|it(?:'s| is) important to note that|it is worth mentioning that|"
+    r"in today['’]s rapidly evolving|this serves as a testament to|it goes without saying that|"
+    r"in order to|it should be noted that|as a matter of fact|when it comes to|"
+    r"at the end of the day|with that being said)\b",
+    re.I,
+)
+_META_COMMENTARY_RE = re.compile(
+    r"\b(?:this section will discuss|the following paragraph examines|we now turn our attention to)\b",
+    re.I,
+)
+_ROADMAP_RE = re.compile(r"\b(?:section|chapter)\s+\d+\s+(?:reviews?|describes?|presents?|outlines?|introduces?)\b", re.I)
+
+_SYNONYM_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("learners_construct", ("student", "students", "learner", "learners", "participant", "participants", "subject", "subjects")),
+    ("patients_construct", ("patient", "patients", "case", "cases", "individual", "individuals")),
+    ("models_construct", ("model", "models", "architecture", "architectures", "framework", "frameworks")),
+)
 
 _LANGUAGE_RULES = (
     ("plural_agreement", re.compile(
@@ -110,7 +175,7 @@ _PREPOSITION = re.compile(r"\b(?:of|among|between|from|in|on|for|with|as|to|near
 
 
 def language_diagnostics(text: str) -> list[dict]:
-    """Return advisory surface issues with zero-based, end-exclusive character offsets."""
+    """Return advisory surface, vague-word (discipline-exempt), and throat-clearing issues."""
     prose = _INLINE_LITERAL.sub(lambda m: " " * len(m[0]), text)
     issues = []
     for code, pattern, message in _LANGUAGE_RULES:
@@ -124,7 +189,37 @@ def language_diagnostics(text: str) -> list[dict]:
                 "excerpt": text[match.start():match.end()],
                 "message": message,
             })
-    return sorted(issues, key=lambda item: item["start"])
+    for match in _VAGUE_WORD_RE.finditer(prose):
+        word = match.group(1).lower()
+        exempt_re = _DISCIPLINE_EXEMPT_CTX.get(word)
+        ctx = prose[max(0, match.start() - 55):min(len(prose), match.end() + 55)]
+        if exempt_re and exempt_re.search(ctx):
+            continue
+        issues.append({
+            "code": "vague_or_inflated_term",
+            "start": match.start(),
+            "end": match.end(),
+            "excerpt": text[match.start():match.end()],
+            "message": f"Confirm whether '{word}' is precise here or can be replaced by a domain-specific term.",
+        })
+    for match in _THROAT_CLEARERS_RE.finditer(prose):
+        issues.append({
+            "code": "throat_clearing_opener",
+            "start": match.start(),
+            "end": match.end(),
+            "excerpt": text[match.start():match.end()],
+            "message": "Consider trimming unnecessary throat-clearing phrasing while preserving epistemic hedges.",
+        })
+    if not _ROADMAP_RE.search(prose):
+        for match in _META_COMMENTARY_RE.finditer(prose):
+            issues.append({
+                "code": "meta_commentary_opener",
+                "start": match.start(),
+                "end": match.end(),
+                "excerpt": text[match.start():match.end()],
+                "message": "Prefer stating the substantive analysis directly instead of meta-commentary.",
+            })
+    return sorted(issues, key=lambda item: (item["start"], item["code"]))
 
 
 def _clean_for_polarity(text: str) -> str:
@@ -154,8 +249,45 @@ def _bound_markers(text: str) -> dict[str, int]:
 
 
 def _certainty_markers(text: str) -> dict[str, int]:
-    # Strip benign hype phrases like "undoubtedly" when comparing epistemic shifts if deleted
     return {k: len(m) for k, pat in CERTAINTY.items() if (m := pat.findall(text))}
+
+
+def _ladder_rungs(text: str) -> list[int]:
+    return [rung for rung, pat in _LADDER_RUNGS if pat.search(text)]
+
+
+def _dropped_protected_hedges(original: str, target: str) -> list[dict[str, Any]]:
+    folded_tgt = fold_text(target).casefold()
+    dropped = []
+    for cat, pat in PROTECTED_HEDGES:
+        missing = []
+        for m in pat.finditer(original):
+            phrase = fold_text(m.group(0)).casefold().strip()
+            if phrase and phrase not in folded_tgt:
+                missing.append(m.group(0).strip())
+        if missing:
+            dropped.append({"category": cat, "phrases": missing})
+    return dropped
+
+
+def _detect_synonym_cycling(src_sents: list[dict], pol_sents: list[dict]) -> list[dict]:
+    src_blob = " ".join(s.get("source_text", "") for s in src_sents if s.get("role") == "prose").casefold()
+    pol_blob = " ".join(s.get("polished_text", "") for s in pol_sents).casefold()
+    findings = []
+    for fam_name, members in _SYNONYM_FAMILIES:
+        src_used = [w for w in members if re.search(rf"\b{re.escape(w)}\b", src_blob)]
+        pol_used = [w for w in members if re.search(rf"\b{re.escape(w)}\b", pol_blob)]
+        # Flag only when polishing introduced extra synonymous labels absent in the source
+        extra = [w for w in pol_used if w not in src_used]
+        if len(src_used) <= 2 and len(pol_used) >= 3 and len(extra) >= 2:
+            findings.append({
+                "check": TERMS,
+                "reason": "synonym_cycling_detected",
+                "family": fam_name,
+                "source_terms": src_used,
+                "target_terms": pol_used,
+            })
+    return findings
 
 
 def _term_pattern(term: str) -> re.Pattern:
@@ -318,12 +450,34 @@ def verify_polish(
         added = list((new_counts - old_counts).elements())
         token_total += sum((old_counts | new_counts).values())
         token_errors += len(added) + len(missing)
+
+        tok_changed_here = False
         if added or missing:
             fail(FACTS, loc, "protected_items_changed", removed=missing, added=added)
+            tok_changed_here = True
+        elif changed:
+            # Fold-before-split numeric & narrative-citation checks (e.g. -0.45 vs 0.58-0.92, Smith (2020))
+            n_before, n_after = extract_numeric_tokens(original), extract_numeric_tokens(target)
+            c_before, c_after = extract_citation_tokens(original), extract_citation_tokens(target)
+            if n_before != n_after:
+                norm_nb = Counter({k.replace(",", ""): v for k, v in n_before.items()})
+                norm_na = Counter({k.replace(",", ""): v for k, v in n_after.items()})
+                if norm_nb == norm_na:
+                    warnings.append({**loc, "reason": "number_format_changed",
+                                     "removed": list((n_before - n_after).elements()),
+                                     "added": list((n_after - n_before).elements())})
+                else:
+                    fail(FACTS, loc, "protected_items_changed",
+                         removed=list((n_before - n_after).elements()),
+                         added=list((n_after - n_before).elements()))
+                    tok_changed_here = True
+            if c_before != c_after:
+                fail(FACTS, loc, "protected_items_changed",
+                     removed=list((c_before - c_after).elements()),
+                     added=list((c_after - c_before).elements()))
+                tok_changed_here = True
 
-        # Benign reordering (e.g., moving (Table 1) or [3]) is allowed.
-        # Only warn if >=2 numeric quantities reordered, and fail if 'respectively' swapped entities.
-        if not added and not missing and old_keys != new_keys:
+        if not tok_changed_here and not added and not missing and old_keys != new_keys:
             old_nums = [fact_key(t) for t in before if is_numeric_token(t)]
             new_nums = [fact_key(t) for t in after if is_numeric_token(t)]
             if len(old_nums) >= 2 and old_nums != new_nums:
@@ -344,21 +498,41 @@ def verify_polish(
         claim_count += 1
         if changed:
             old_claim, new_claim = _certainty_markers(original), _certainty_markers(target)
-            audit_row.update(source_claim_markers=old_claim, target_claim_markers=new_claim)
+            old_rungs, new_rungs = _ladder_rungs(original), _ladder_rungs(target)
+            old_modal = bool(_MODAL_HEDGE_RE.search(original))
+            new_modal = bool(_MODAL_HEDGE_RE.search(target))
+            audit_row.update(source_claim_markers=old_claim, target_claim_markers=new_claim,
+                             source_rungs=old_rungs, target_rungs=new_rungs)
+
             old_set, new_set = set(old_claim), set(new_claim)
-            # Only block true epistemic/causal distortion:
-            # 1) Correlational <-> Causal flip
-            # 2) Tentative -> Absolute escalation
             corr_causal_flip = (
                 ("correlational" in old_set and "causal" in new_set and "causal" not in old_set)
                 or ("causal" in old_set and "correlational" in new_set and "correlational" not in old_set)
             )
             tentative_to_abs = ("tentative" in old_set and "absolute" in new_set and "absolute" not in old_set)
-            if corr_causal_flip or tentative_to_abs:
-                fail(CLAIM, loc, "claim_strength_or_relation_changed", source=old_claim, target=new_claim)
+            modal_dropped = old_modal and not new_modal
+            rung_shifted = bool(
+                old_rungs and new_rungs and max(old_rungs) != max(new_rungs)
+                and (
+                    abs(max(old_rungs) - max(new_rungs)) >= 1
+                    and not (max(old_rungs) == 5 and max(new_rungs) == 6 and "causes" not in target.lower() and "proves" not in target.lower())
+                )
+            )
+            if corr_causal_flip or tentative_to_abs or modal_dropped or rung_shifted:
+                direction = (
+                    "modal_hedge_dropped" if modal_dropped
+                    else ("downgraded" if old_rungs and new_rungs and max(new_rungs) < max(old_rungs) else "upgraded")
+                )
+                fail(CLAIM, loc, "claim_strength_or_relation_changed",
+                     ladder_direction=direction, source=old_claim, target=new_claim,
+                     source_rungs=old_rungs, target_rungs=new_rungs)
                 claim_failures += 1
             elif old_claim != new_claim:
                 warnings.append({**loc, "reason": "review_claim_wording_shift", "source": old_claim, "target": new_claim})
+
+            for drop in _dropped_protected_hedges(original, target):
+                fail(CLAIM, loc, "protected_hedge_dropped", **drop)
+                claim_failures += 1
 
             # Hard polarity reversal check (ignoring Chinese/English non-negating compounds)
             old_pol, new_pol = _polarity_markers(original), _polarity_markers(target)
@@ -367,7 +541,6 @@ def verify_polish(
             if old_pol != new_pol or (len(old_clauses_pol) == len(new_clauses_pol) and old_clauses_pol != new_clauses_pol):
                 fail(SCOPE, loc, "polarity_reversed_or_dropped", source=old_pol, target=new_pol)
             else:
-                # Bound/direction markers: block reversal of increase<->decrease or at_least<->at_most
                 old_bnd, new_bnd = _bound_markers(original), _bound_markers(target)
                 dir_flip = (
                     ("increase" in old_bnd and "decrease" in new_bnd and "decrease" not in old_bnd)
@@ -432,7 +605,6 @@ def verify_polish(
             if entry.get("source") != "custom_glossary" and not entry.get("variants"):
                 continue
             if any(pattern.search(original) for _, pattern in forms) and not forms[0][1].search(target):
-                # Allow plural -s of canonical form (e.g. Support Vector Machines for Support Vector Machine)
                 plural_pat = _term_pattern(canon + "s")
                 if not plural_pat.search(target):
                     term_failures += 1
@@ -443,6 +615,9 @@ def verify_polish(
                     term_failures += 1
                     fail(TERMS, loc, "noncanonical_variant", variant=variant, expected=canon)
 
+    if edited > 0:
+        warnings.extend(_detect_synonym_cycling(src_sents, pol_sents))
+
     if glossary.get("conflicts"):
         for c in glossary["conflicts"]:
             if c.get("code") == "glossary_conflict":
@@ -451,7 +626,7 @@ def verify_polish(
                 warnings.append({"reason": "review_acronym_expansion_variation", **c})
 
     return {
-        "schema_version": "writing-02-qa/v2",
+        "schema_version": "writing-02-qa/v3",
         "passed": all(checks.values()),
         "checks": checks,
         "metrics": {

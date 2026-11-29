@@ -14,6 +14,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from doc_io import docx_passages, read_text, write_json_atomic, write_text_lf
 from evidence import IndexStore
 from export_manuscript import case_exports, export_manuscript
 from output_contract import (
@@ -25,9 +26,7 @@ from output_contract import (
     pick_status_value,
     required_contract_fields,
 )
-from param_matrix import render_parameter_matrix_md, render_repro_gap_md
-from pdf_utils import write_json_atomic, write_text_lf
-from source_readers import docx_passages, read_text
+from param_matrix import render_parameter_matrix_md, render_provenance_scan_md, render_repro_gap_md
 from verify_methods import verify_methods
 
 
@@ -103,8 +102,10 @@ def _merge_matrix(matrix: dict, ledger: dict) -> dict:
     return merged
 
 
-def _render_repro_and_questions(repro_checks: dict, ingested: dict, ledger: dict, is_zh: bool = False) -> str:
+def _render_repro_and_questions(repro_checks: dict, ingested: dict, ledger: dict, prov_scan: dict | None = None, is_zh: bool = False) -> str:
     lines = [render_repro_gap_md(repro_checks, ingested)]
+    if prov_scan:
+        lines.extend(["", render_provenance_scan_md(prov_scan, is_zh=is_zh)])
     questions = ledger.get("author_questions") or []
     limitations = ledger.get("limitations") or []
     if limitations:
@@ -160,6 +161,8 @@ def run_finalize(
     ingested = _load_json(work_dir / "ingested.json")
     matrix = _load_json(work_dir / "parameter_matrix.json")
     repro_checks = _load_json(work_dir / "repro_gap_scan.json")
+    prov_file = work_dir / "provenance_scan.json"
+    prov_scan = _load_json(prov_file) if prov_file.is_file() else {}
     index_entries = _load_json(work_dir / "index.json")
     index_store = IndexStore(index_entries)
 
@@ -209,7 +212,7 @@ def run_finalize(
             ans_uncertainties.extend(answer_data["uncertainties"])
 
     merged_matrix = _merge_matrix(matrix, ledger)
-    qa = verify_methods(chapter_raw, ingested, merged_matrix, ledger, index_store, task_mode=task_mode)
+    qa = verify_methods(chapter_raw, ingested, merged_matrix, ledger, index_store, task_mode=task_mode, provenance_scan=prov_scan)
     must_fix = list(qa["must_fix"])
 
     # Export manuscript & supporting tables
@@ -228,7 +231,7 @@ def run_finalize(
             must_fix.append({"check": "export", **ei})
 
     param_table_md = render_parameter_matrix_md(merged_matrix, is_zh=is_zh)
-    repro_md = _render_repro_and_questions(repro_checks, ingested, ledger, is_zh=is_zh)
+    repro_md = _render_repro_and_questions(repro_checks, ingested, ledger, prov_scan=prov_scan, is_zh=is_zh)
 
     write_text_lf(out_dir / "parameter_table.md", param_table_md)
     write_text_lf(out_dir / "reproducibility_and_questions.md", repro_md)
@@ -263,6 +266,16 @@ def run_finalize(
         intent = "partial"
     status_val = pick_status_value(contract, intent)
 
+    planned_vs_executed = ledger.get("planned_vs_executed") or prov_scan.get("planned_vs_executed", [])
+    negative_results = ledger.get("negative_results") or prov_scan.get("negative_results", [])
+    experiment_alignment = ledger.get("experiment_alignment") or []
+    failure_mode_audit = {
+        "mode_1_signals": prov_scan.get("mode_1_signals", {}),
+        "mode_3_seed_inventory": prov_scan.get("mode_3_seed_inventory", {}),
+        "mode_4_fairness": prov_scan.get("mode_4_fairness", {}),
+        "is_protocol_only": prov_scan.get("is_protocol_only", False),
+    }
+
     products: Dict[str, Any] = {
         "case_id": case_id,
         "status": status_val,
@@ -291,6 +304,10 @@ def run_finalize(
         "change_records": changes,
         "uncertainties": uncertainties,
         "limitations": ledger.get("limitations") or uncertainties,
+        "planned_vs_executed": planned_vs_executed,
+        "negative_results": negative_results,
+        "experiment_alignment": experiment_alignment,
+        "failure_mode_audit": failure_mode_audit,
         "artifacts": artifacts,
         "metrics": qa["metrics"],
         "verification": qa["checks"],
@@ -331,6 +348,10 @@ def run_finalize(
         "change_records": changes,
         "author_questions": questions,
         "uncertainties": uncertainties,
+        "planned_vs_executed": planned_vs_executed,
+        "negative_results": negative_results,
+        "experiment_alignment": experiment_alignment,
+        "failure_mode_audit": failure_mode_audit,
         "verification": {
             "passed": len(must_fix) == 0,
             "checks": qa["checks"],

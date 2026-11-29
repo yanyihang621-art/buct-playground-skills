@@ -1,22 +1,16 @@
-# writing-02-polishing
+# Academic Language Polishing (`writing-02-polishing`)
 
-Academic language polishing Skill for `product-arena-02-7051d92d` (AI 学术语言润色).
+Lean, autonomous-sandbox skill for academic manuscript polishing, bilingual alignment, semantic conservation, and contract-compliant delivery.
 
-## Architecture (v5)
+## Core Modules
 
-1. **`scripts/prepare.py`**: Column-aware ingestion of `.md`, `.txt`, `.tex`, `.rst`, `.docx`, `.pdf` (via `parse_pdf.py`), and inline `case.json` payloads; extracts custom/auto terminology and cross-section spelling/hyphenation/acronym drift (`terminology_audit.py`); computes advisory surface diagnostics (`verify_polish.language_diagnostics`); generates `/app/work/w02/case_brief.md` (untruncated), `manuscript_indexed.md`, `answer_template.json`, `edits_template.json`, and immediately writes a contract-compliant skeleton `/app/output/result.json`.
-2. **`scripts/find.py`**: Targeted lookup over indexed sentence spans, reference/context materials, terminology entries, or rendered PDF pages.
-3. **`scripts/finalize.py`**: Accepts sparse `/app/work/w02/edits.json` (only changed/bilingual/queried sentences required) OR full `/app/work/w02/polished_draft.md`, runs high-precision verification (`verify_polish.py`) separating blocking `must_fix` from advisory `warnings`, handles bilingual alignment + translation fact checks, patches/exports `.docx` + `.pdf` + `.png` previews (`export_docx.py`), and aligns `/app/output/result.json` to both closed (`additionalProperties: false` + `polish_audit.json`) and open `output_contract` schemas.
+1. **`scripts/prepare.py`**: Ingests `.docx` (with Word heading styles), column-aware `.pdf` (via lightweight `scripts/pdf_reader.py`), `.tex`, `.md`, `.txt`, and external glossaries; segments prose while protecting tables/equations/headings; performs scoped acronym lifecycle & cross-section drift audits (`scripts/terminology_audit.py`); writes untruncated `case_brief.md`, `manuscript_indexed.md`, `answer_template.json`, and an early skeleton `/app/output/result.json`.
+2. **`scripts/find.py`**: Targeted lookup over manuscript spans, glossaries, references, and PDF page renders.
+3. **`scripts/finalize.py`**: Merges sparse `edits.json` or full `polished_draft.md`; verifies semantic/numeric/citation conservation (`verify_polish.py` + `text_utils.py`) including the **6-rung bidirectional claim-strength ladder**, **3-class protected hedging phrases**, **fold-before-split numbers/citations**, **discipline-exempt writing quality diagnostics**, and **anti-synonym-cycling**; exports MD/DOCX/PDF/PNG and aligns `/app/output/result.json`.
 
-## Quick Local Run (Example)
+## Verification
 
-```bash
-export PYTHONDONTWRITEBYTECODE=1
-python3 scripts/prepare.py --input examples --case examples/example_case.json --work /tmp/w02_work --out /tmp/w02_out
-python3 scripts/finalize.py --case examples/example_case.json --work /tmp/w02_work --out /tmp/w02_out --edits examples/example_edits.json
+```powershell
+$env:PYTHONDONTWRITEBYTECODE = "1"
+python scripts/self_test.py
 ```
-
-## Dependencies
-
-- Python 3.10+ standard library (core pipeline works zero-dependency on `.md`/`.txt`/`.tex`/`.json`/`.csv`/`.tsv`).
-- Optional enhancements preinstalled in Harbor: `PyMuPDF` (`fitz`) / `pypdf` / `pdftotext` for PDFs, `python-docx` + `lxml` + LibreOffice (`soffice`) for `.docx` patching and PDF/PNG preview rendering, `PyYAML` for YAML style/glossary parsing.

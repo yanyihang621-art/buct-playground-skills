@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared I/O, invariant token extraction, normalized quantities, and style loader."""
+"""Shared I/O, fold-before-split token conservation, invariant spans, and style loader."""
 
 from __future__ import annotations
 
@@ -8,12 +8,29 @@ import os
 import re
 import tempfile
 import unicodedata
+from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
+
+_DASH_FOLD = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2015": "-", "\u2212": "-"})
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
+
+_MANTISSA = r"(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+_EXPONENT = r"(?:[eE][-+]?\d+)?"
+FOLDED_NUMBER_RE = re.compile(
+    rf"(?:(?<=[\s(\[=:,;])|^)-?{_MANTISSA}{_EXPONENT}%?(?![A-Za-z\d]|\.\d)"
+    rf"|(?<![A-Za-z\d.]){_MANTISSA}{_EXPONENT}%?(?![A-Za-z\d]|\.\d)"
+)
+BRACKET_CITE_RE = re.compile(r"\[@[^\]]+\]|[\[【]\s*\d[\d,;\s-]*[\]】]")
+_PAREN_YEAR_RE = re.compile(r"[(（][^()（）\n]{0,160}?(?:18|19|20)\d{2}[a-z]?[^()（）\n]{0,40}[)）]")
+_LEADING_NARRATIVE_RE = re.compile(
+    r"((?<![A-Za-z])(?:[A-Z][A-Za-z'’-]+(?:\s+(?:&|and|et\s+al\.?))?(?:\s+|,\s*)){1,5})$"
+)
 
 _NUMBER = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
 _UNIT = (
@@ -46,6 +63,37 @@ _CROSSREF_RE = re.compile(
     re.I,
 )
 _NUMERIC_HEAD_RE = re.compile(r"^[<>≤≥≈~±=+−.\d-]")
+
+
+def fold_text(text: str) -> str:
+    """Apply NFKC normalization and dash/minus folding over the full string prior to tokenization."""
+    return unicodedata.normalize("NFKC", text).translate(_DASH_FOLD)
+
+
+def extract_numeric_tokens(text: str) -> Counter:
+    """Extract numeric tokens after fold-before-split normalization (distinguishing ranges from signed negatives)."""
+    folded = _CODE_SPAN_RE.sub(" ", _COMMENT_RE.sub(" ", fold_text(text)))
+    return Counter(m.group(0) for m in FOLDED_NUMBER_RE.finditer(folded))
+
+
+def extract_citation_tokens(text: str) -> Counter:
+    """Extract bracketed, parenthetical, and narrative author-year citation tokens in O(n) time."""
+    folded = _COMMENT_RE.sub(" ", fold_text(text))
+    tokens: Counter = Counter()
+    for m in BRACKET_CITE_RE.finditer(folded):
+        tokens[re.sub(r"\s+", " ", m.group(0))] += 1
+    for m in _PAREN_YEAR_RE.finditer(folded):
+        inner = m.group(0)
+        is_bare_year = bool(re.fullmatch(r"[(（]\s*(?:18|19|20)\d{2}[a-z]?\s*[)）]", inner))
+        if is_bare_year:
+            prefix = folded[max(0, m.start() - 80):m.start()]
+            lead = _LEADING_NARRATIVE_RE.search(prefix)
+            if lead:
+                phrase = re.sub(r"\s+", " ", f"{lead.group(1).strip()} {inner.strip()}")
+                tokens[phrase] += 1
+        elif re.search(r"[A-Z\u4e00-\u9fff]", inner):
+            tokens[re.sub(r"\s+", " ", inner.strip())] += 1
+    return tokens
 
 
 def write_text_lf(path: Path, text: str) -> None:

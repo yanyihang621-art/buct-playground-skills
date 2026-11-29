@@ -263,7 +263,7 @@ def run_prepare(
 
     summary_lines = [
         f"CASE_ID: {case_id} | lang={language} | register={reg} | bilingual={bilingual} | format={meta_payload['format']}",
-        f"SPANS: {meta_payload['sentence_count']} total, {meta_payload['prose_count']} prose | diagnostics={len(language_notes)} | drift={len(glossary.get('drift_findings', []))}",
+        f"SPANS: {meta_payload['sentence_count']} total, {meta_payload['prose_count']} prose | diagnostics={len(language_notes)} | drift={len(glossary.get('drift_findings', []))} | acronym_audit={len(glossary.get('acronym_findings', []))}",
         f"CASE_BRIEF: {brief_path}",
         f"INDEXED_MANUSCRIPT: {work_dir / 'manuscript_indexed.md'}",
         f"ANSWER_TEMPLATE: {work_dir / 'answer_template.json'}",

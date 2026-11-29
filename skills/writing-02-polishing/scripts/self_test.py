@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test suite for writing-02-polishing v5."""
+"""Self-test suite for writing-02-polishing v6."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -15,7 +16,14 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from finalize import run_finalize
 from prepare import run_prepare
-from text_utils import write_json_atomic, write_text_lf
+from terminology_audit import extract_manuscript_glossary
+from text_utils import (
+    extract_citation_tokens,
+    extract_numeric_tokens,
+    write_json_atomic,
+    write_text_lf,
+)
+from verify_polish import language_diagnostics
 
 
 def _read_json(path: Path):
@@ -146,9 +154,7 @@ def test_2_zero_false_positive_benign_polishing(base: Path):
     )
     assert res["rc"] == 0, res["validation"]
     assert res["validation"]["must_fix"] == [], res["validation"]["must_fix"]
-    # Honest author query must NOT poison status to partial!
     assert res["result"]["status"] in ("completed", "success"), res["result"]["status"]
-    # Singular/plural SVM must NOT raise acronym_expansion_conflict
     gls = _read_json(res["work"] / "glossary.json")
     assert not any(c.get("code") == "acronym_expansion_conflict" for c in gls.get("conflicts", [])), gls["conflicts"]
     return {"passed": True, "must_fix": 0, "warnings": res["validation"]["warnings_count"]}
@@ -334,6 +340,172 @@ def test_8_two_column_pdf_and_empty_input(base: Path):
     return {"passed": True}
 
 
+def test_9_bidirectional_claim_ladder_and_modal_drop(base: Path):
+    draft = (
+        "Baseline score predicts retention across cohorts.\n"
+        "Vitamin D supplementation may support bone density.\n"
+        "Exercise affects metabolic rate.\n"
+    )
+    prep = _run_case(base, "t9_prep", {"draft.md": draft}, {"case_id": "t9_ladder"}, edits_obj={"sentences": []})
+    prose = [s for s in _read_json(prep["work"] / "guarded_sentences.json")["sentences"] if s["role"] == "prose"]
+
+    # Weakening: predicts -> is associated with (must block)
+    r_down = _run_case(base, "t9_down", {"draft.md": draft}, {"case_id": "t9_ladder"}, edits_obj={
+        "sentences": [{
+            "sent_id": prose[0]["sent_id"],
+            "polished_text": "Baseline score is associated with retention across cohorts.",
+            "edit_type": "style:wording",
+            "rationale": "Rephrase prediction verb.",
+        }]
+    })
+    assert r_down["rc"] == 1 and any(m.get("reason") == "claim_strength_or_relation_changed" and m.get("ladder_direction") == "downgraded" for m in r_down["validation"]["must_fix"])
+
+    # Dropping modal hedge: may support -> supports (must block)
+    r_mod = _run_case(base, "t9_mod", {"draft.md": draft}, {"case_id": "t9_ladder"}, edits_obj={
+        "sentences": [{
+            "sent_id": prose[1]["sent_id"],
+            "polished_text": "Vitamin D supplementation supports bone density.",
+            "edit_type": "style:concision",
+            "rationale": "Trim modal verb.",
+        }]
+    })
+    assert r_mod["rc"] == 1 and any(m.get("ladder_direction") == "modal_hedge_dropped" for m in r_mod["validation"]["must_fix"])
+
+    # Same-rung benign swap: affects -> influences (must pass cleanly)
+    r_same = _run_case(base, "t9_same", {"draft.md": draft}, {"case_id": "t9_ladder"}, edits_obj={
+        "sentences": [{
+            "sent_id": prose[2]["sent_id"],
+            "polished_text": "Regular exercise influences metabolic rate.",
+            "edit_type": "style:precision",
+            "rationale": "Keep identical rung-5 verb while tightening subject.",
+        }]
+    })
+    assert r_same["rc"] == 0, r_same["validation"]
+    return {"passed": True}
+
+
+def test_10_protected_hedges_and_quality_exemptions(base: Path):
+    draft = (
+        "It is important to note that our preliminary analysis in this sample reflects work conducted between 2020 and 2024.\n"
+        "From a former evaluator perspective, the committee reviewed 12 sites.\n"
+        "We applied a robust estimator to study the ecological landscape via a paradigm shift in students learning.\n"
+        "The students practiced daily, and students retained high recall.\n"
+    )
+    prep = _run_case(base, "t10_prep", {"draft.md": draft}, {"case_id": "t10_hedges"}, edits_obj={"sentences": []})
+    prose = [s for s in _read_json(prep["work"] / "guarded_sentences.json")["sentences"] if s["role"] == "prose"]
+
+    # Compressing throat-clearer while preserving epistemic + temporal hedges MUST pass
+    r_good = _run_case(base, "t10_good", {"draft.md": draft}, {"case_id": "t10_hedges"}, edits_obj={
+        "sentences": [{
+            "sent_id": prose[0]["sent_id"],
+            "polished_text": "Our preliminary analysis in this sample reflects work conducted between 2020 and 2024.",
+            "edit_type": "register:concision",
+            "rationale": "Remove throat-clearing opener while keeping preliminary, scope, and 2020-2024 hedges verbatim.",
+        }]
+    })
+    assert r_good["rc"] == 0, r_good["validation"]
+
+    # Dropping epistemic/temporal/reflexivity hedges MUST block
+    r_bad_ep = _run_case(base, "t10_bad_ep", {"draft.md": draft}, {"case_id": "t10_hedges"}, edits_obj={
+        "sentences": [{
+            "sent_id": prose[0]["sent_id"],
+            "polished_text": "Our analysis reflects work conducted recently.",
+            "edit_type": "register:concision",
+            "rationale": "Shorten sentence for word cap.",
+        }]
+    })
+    assert r_bad_ep["rc"] == 1 and any(m.get("reason") == "protected_hedge_dropped" for m in r_bad_ep["validation"]["must_fix"])
+
+    r_bad_ref = _run_case(base, "t10_bad_ref", {"draft.md": draft}, {"case_id": "t10_hedges"}, edits_obj={
+        "sentences": [{
+            "sent_id": prose[1]["sent_id"],
+            "polished_text": "The committee reviewed 12 sites.",
+            "edit_type": "register:concision",
+            "rationale": "Omit author positionality clause.",
+        }]
+    })
+    assert r_bad_ref["rc"] == 1 and any(m.get("reason") == "protected_hedge_dropped" and m.get("category") == "reflexivity" for m in r_bad_ref["validation"]["must_fix"])
+
+    # Discipline exemptions: 'robust estimator', 'ecological landscape', 'paradigm shift' must NOT warn as vague
+    diags = language_diagnostics("A robust estimator captures the ecological landscape through a paradigm shift.")
+    assert not any(d["code"] == "vague_or_inflated_term" for d in diags), diags
+
+    # Synonym cycling check: rotating 'students' -> 'learners' + 'participants' + 'subjects' warns advisorial
+    r_cyc = _run_case(base, "t10_cyc", {"draft.md": draft}, {"case_id": "t10_hedges"}, edits_obj={
+        "sentences": [
+            {
+                "sent_id": prose[2]["sent_id"],
+                "polished_text": "We applied a robust estimator to study the ecological landscape via a paradigm shift in participants and learners.",
+                "edit_type": "style:variation",
+                "rationale": "Vary subject terminology.",
+            },
+            {
+                "sent_id": prose[3]["sent_id"],
+                "polished_text": "The subjects practiced daily, and learners retained high recall.",
+                "edit_type": "style:variation",
+                "rationale": "Vary repeated term.",
+            },
+        ]
+    })
+    assert r_cyc["rc"] == 0  # strictly advisory
+    return {"passed": True}
+
+
+def test_11_fold_before_split_and_redos_guard(base: Path):
+    src = "Range ０.58–０.92, slope β = −0.45, Avogadro 6.02e23, 共612名样本, Model-A7, v2.7.10a, Smith (2020)."
+    same = "Range 0.58-0.92, slope β = -0.45, Avogadro 6.02e23, 共612名样本, Model-A7, v2.7.10a, Smith (2020)."
+    assert extract_numeric_tokens(src) == extract_numeric_tokens(same), (extract_numeric_tokens(src), extract_numeric_tokens(same))
+    assert "-0.45" in extract_numeric_tokens(same)
+    assert "0.58" in extract_numeric_tokens(same) and "0.92" in extract_numeric_tokens(same)
+    assert "6.02e23" in extract_numeric_tokens(same)
+    assert "612" in extract_numeric_tokens(same)
+    assert "7" not in extract_numeric_tokens(same)  # Model-A7 excluded
+    assert extract_citation_tokens(same)["Smith (2020)"] == 1
+
+    # ReDoS timing test
+    t0 = time.perf_counter()
+    _ = extract_citation_tokens(" ".join(["Alpha"] * 600) + " without a year.")
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.1, f"Citation extraction too slow: {elapsed:.3f}s"
+
+    # Narrative author change Smith -> Jones MUST block in verify_polish
+    draft = "Smith (2020) reported 0.58-0.92 recovery at β = -0.45.\n"
+    prep = _run_case(base, "t11_prep", {"draft.md": draft}, {"case_id": "t11"}, edits_obj={"sentences": []})
+    sid = _read_json(prep["work"] / "guarded_sentences.json")["sentences"][0]["sent_id"]
+    bad = _run_case(base, "t11_bad", {"draft.md": draft}, {"case_id": "t11"}, edits_obj={
+        "sentences": [{
+            "sent_id": sid,
+            "polished_text": "Jones (2020) reported 0.58-0.92 recovery at β = -0.45.",
+            "edit_type": "style:clarity",
+            "rationale": "Change author name mistakenly.",
+        }]
+    })
+    assert bad["rc"] == 1 and any(m.get("reason") == "protected_items_changed" for m in bad["validation"]["must_fix"])
+    return {"passed": True, "redos_s": round(elapsed, 5)}
+
+
+def test_12_scoped_acronyms_and_exemptions(base: Path):
+    ms = (
+        "# Abstract\n"
+        "Random forest (RF) was tested with H2O and CO2 controls (SD = 1.2, CI = 95%). Table IV summarizes stage IIIB.\n\n"
+        "# 中文摘要\n"
+        "本研究采用支持向量机（Support Vector Machine, SVM）分析结果。\n\n"
+        "# Introduction\n"
+        "However RF failed here before definition.\n"
+        "Later we define Random Forest (RF) cleanly.\n"
+        "An undefined XYZ metric appeared here too.\n"
+    )
+    gls = extract_manuscript_glossary(ms)
+    findings = gls.get("acronym_findings", [])
+    acrs_flagged = {f["acronym"] for f in findings}
+    assert "RF" in acrs_flagged  # used before body definition despite abstract definition
+    assert "XYZ" in acrs_flagged
+    assert "SVM" not in acrs_flagged  # bilingual Chinese+English def recognized
+    for ex in ("H2O", "CO2", "SD", "CI", "IV", "IIIB"):
+        assert ex not in acrs_flagged, f"{ex} should be exempt, got {findings}"
+    return {"passed": True, "findings": len(findings)}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", default=None)
@@ -356,6 +528,10 @@ def main() -> int:
         ("test_6_closed_contract_and_artifact_names", test_6_closed_contract_and_artifact_names),
         ("test_7_docx_patching_and_pdf_fallback", test_7_docx_patching_and_pdf_fallback),
         ("test_8_two_column_pdf_and_empty_input", test_8_two_column_pdf_and_empty_input),
+        ("test_9_bidirectional_claim_ladder_and_modal_drop", test_9_bidirectional_claim_ladder_and_modal_drop),
+        ("test_10_protected_hedges_and_quality_exemptions", test_10_protected_hedges_and_quality_exemptions),
+        ("test_11_fold_before_split_and_redos_guard", test_11_fold_before_split_and_redos_guard),
+        ("test_12_scoped_acronyms_and_exemptions", test_12_scoped_acronyms_and_exemptions),
     ]
     report = {"all_passed": True, "tests": {}}
     for name, fn in tests:

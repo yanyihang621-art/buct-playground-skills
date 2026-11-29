@@ -1,21 +1,16 @@
-# Validator & Pipeline Benchmark (`writing-02-polishing` v5)
+# Writing 02 Validation & Benchmark Summary
 
-> **Scope note**: All metrics below were measured locally on synthetic regression suites, worked examples, and real-paper PDF/DOCX dogfood runs. They verify deterministic ingestion, invariant checking, and schema alignment—not platform evaluation scores.
-
-## 1. Self-Test Suite (`scripts/self_test.py`)
-
-- **Result**: `8 / 8` test groups passed (`all_passed: true`).
-  1. `test_1_sparse_edits_and_early_skeleton`: Sparse `edits.json` (unmentioned prose defaults cleanly to unchanged), Markdown divider rows protected as `structural`, early skeleton `result.json` written during `prepare.py`, `edited_count = 1`, `must_fix = []`.
-  2. `test_2_zero_false_positive_benign_polishing`: Accepts benign `(Table 1)` fronting, `"More and more" -> "An increasing number of"`, `"can make better" -> "improve"`, `"due to the fact that" -> "because"`, Chinese `"不仅...而且..."`, singular/plural acronym `"SVM"`, and `uncertain: true` author queries without triggering false `must_fix` or `partial` status (`must_fix = 0`, `status = success`).
-  3. `test_3_adversarial_fault_injections`: `8 / 8` adversarial faults caught (`protected_items_changed` on number & citation mutations, `paired_entities_swapped_at_unchanged_values` on `respectively` swap, `claim_strength_or_relation_changed` on correlation-to-causation & tentative-to-absolute escalations, `polarity_reversed_or_dropped`, `noncanonical_variant` on custom glossary, and `changed_sentence_needs_specific_type_and_rationale` on generic `"polish"`).
-  4. `test_4_direct_polished_draft_mode`: Full `polished_draft.md` alignment (`edited_count = 1`, `must_fix = []`).
-  5. `test_5_bilingual_and_translation_fact_check`: Bilingual alignment passes on faithful EN-ZH translation and rejects `350 K -> 450 K` translation drift (`translation_numeric_values`).
-  6. `test_6_closed_contract_and_artifact_names`: Closed `additionalProperties: false` schema + nested closed `revision_log` (`before`/`after`/`reason`) projection + `polish_audit.json` sidecar + custom `artifact_names`.
-  7. `test_7_docx_patching_and_pdf_fallback`: Run-level OOXML `.docx` patching + PDF/PNG preview export (`polished_manuscript.docx` = `36,647` bytes).
-  8. `test_8_two_column_pdf_and_empty_input`: Column-aware 2-column PDF reading order preserved and empty input returns honest `status: unable`.
-
-## 2. Worked Example & Real-Paper Dogfood
-
-- **Worked Example** (`examples/example_case.json`): `pass = true`, `status = success`, `edited_count = 1`, `must_fix = []`, `warnings_count = 0`.
-- **Dogfood (a) — Bilingual DOCX + Drift + Chinglish**: `rc = 0`, `elapsed = 5.583s`, `drift_detected = 2` (`hyper-parameter`/`hyperparameter` and `modeling`/`modelling`), `cleared_language_flags = 1`, `token_invariance = 1.0`, `must_fix = []`, `warnings_count = 0`, `polished_manuscript.docx` generated.
-- **Dogfood (b) — Real 16-Page 2-Column PDF (`devlin2019_bert.pdf`)**: `elapsed = 4.449s`, `spans = 897` (`860` prose), `reading_order_ok = true` (`Abstract < Introduction < Related Work`).
+- **v6 Slim Architecture**: Removed 8 Reading-track PDF/OCR/table modules (`33 -> 25` files), replaced by standalone `scripts/pdf_reader.py`.
+- **Self-test Suite (`scripts/self_test.py`)**: **12/12 automated tests passed** covering:
+  1. Sparse `edits.json` + early skeleton `result.json` + Markdown table divider guard
+  2. Benign academic polishing (`(Table 1)`, `[3]`, `不仅`, `due to the fact that -> because`, singular/plural acronyms) with 0 false positives
+  3. 8 adversarial fault injections (number change, dropped citation, swapped `respectively`, correlational->causal, tentative->absolute, polarity flip, locked glossary variant, generic rationale)
+  4. Direct `polished_draft.md` mode
+  5. Bilingual alignment & translation numeric/unit invariance
+  6. Closed `additionalProperties: false` schema projection + custom `artifact_names`
+  7. Run-level OOXML DOCX patching
+  8. 2-column PDF reading-order preservation & empty-input `unable` handling
+  9. 6-rung bidirectional claim-strength ladder (`predicts -> associated with`, modal hedge drop, same-rung `affects -> influences`)
+  10. 3-class protected hedging phrases (epistemic/reflexivity/temporal), discipline exemptions (`robust estimator`, `ecological landscape`, `paradigm shift`), & synonym cycling advisory check
+  11. Fold-before-split numeric/citation conservation (`0.58-0.92`, `β = -0.45`, `6.02e23`, `共612名`, `Model-A7` exclusion, `Smith (2020) -> Jones (2020)`, ReDoS `< 0.1s`)
+  12. Scoped acronym lifecycle (`abstract_en`/`abstract_zh`/`body`, bilingual `全称（English, ABBR）`, exemptions for `H2O`, `CO2`, `Table IV`, `stage IIIB`, `SD`, `CI`)

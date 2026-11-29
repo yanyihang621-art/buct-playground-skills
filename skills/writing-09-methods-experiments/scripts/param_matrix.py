@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reconcile parameters across 4 precedence tiers, build run metrics table, and scan reproducibility gaps."""
+"""Reconcile parameters across 4 precedence tiers, build run metrics table, and run Lu 2026 failure-mode/provenance pre-scans."""
 
 from __future__ import annotations
 
@@ -27,6 +27,27 @@ PARAM_ALIASES = {
     "dropout": "dropout",
     "weight_decay": "weight_decay",
 }
+
+_CRASH_RE = re.compile(
+    r"(?:\b(?:traceback\s*\(most recent call last\)|runtimeerror|valueerror|cuda out of memory|"
+    r"oom|segmentation fault|nan\b|loss\s*[=:]\s*nan|exit(?:ed)?\s*(?:with\s*)?(?:code|status)\s*[:=]?\s*[1-9]\d*|"
+    r"crashed|aborted|killed)\b)",
+    re.I,
+)
+_ZERO_VAR_RE = re.compile(r"(?:±|\+/-|\b(?:std|sd|sem|variance)\s*[=:])\s*0+(?:\.0+)?%?(?![0-9.])", re.I)
+_SEED_LIST_RE = re.compile(r"\b(?:random_)?seeds?\s*[=:]\s*\[?([0-9,\s]+)\]?", re.I)
+_REPEAT_COUNT_RE = re.compile(r"\b(?:n_seeds|num_seeds|n_repeats|repeats)\s*[=:]\s*(\d+)", re.I)
+_NEG_RES_RE = re.compile(
+    r"\b(?:not significant|no significant|p\s*[=>]\s*0\.(?:0[5-9]|[1-9]\d*)|"
+    r"null result|did not improve|failed to outperform|underperformed|no improvement)\b|"
+    r"无显著差异|未显著提升|阴性结果|负结果",
+    re.I,
+)
+_UNEXECUTED_RE = re.compile(
+    r"\b(?:not run|not executed|skipped|to be tested|planned only|future experiment|omitted due to)\b|"
+    r"未执行|尚未运行|拟开展|计划进行",
+    re.I,
+)
 
 
 def _norm_param_name(name: str) -> str:
@@ -59,7 +80,6 @@ def reconcile_parameters(observations: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     for (scope, canon), obs_list in sorted(grouped.items()):
         full_name = f"{scope}.{canon}" if scope else canon
-        # Deduplicate exact (tier, source, locator, value)
         unique_obs = []
         seen = set()
         for o in obs_list:
@@ -78,7 +98,6 @@ def reconcile_parameters(observations: List[Dict[str, Any]]) -> Dict[str, Any]:
         all_distinct = {_norm_val(o["value"]): o for o in unique_obs}
 
         if len(top_distinct) > 1:
-            # Genuine unresolved conflict at the SAME precedence tier!
             conflicts.append({
                 "parameter": full_name,
                 "reason": "same_tier_conflict",
@@ -86,12 +105,7 @@ def reconcile_parameters(observations: List[Dict[str, Any]]) -> Dict[str, Any]:
             })
             effective = top_obs[0]
             status = "conflict"
-        elif len(all_distinct) > 1 and highest_rank == 2 and 4 in by_tier:
-            # Unreachable branch, covered below when highest_rank == 4
-            effective = top_obs[0]
-            status = "resolved"
         elif len(all_distinct) > 1:
-            # Check if lower-tier values were cleanly overridden by a higher tier
             lower_vals = {_norm_val(o["value"]) for r, lst in by_tier.items() if r < highest_rank for o in lst}
             top_val_key = next(iter(top_distinct))
             if lower_vals - {top_val_key}:
@@ -161,19 +175,22 @@ def render_parameter_matrix_md(matrix: Dict[str, Any], is_zh: bool = False) -> s
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_run_metrics_md(runs: List[Dict[str, Any]]) -> str:
+def render_run_metrics_md(runs: List[Dict[str, Any]], max_rows: int | None = None) -> str:
     lines = [
         "# Run & Baseline Observations",
         "",
         "| Run ID | Group / Arm | Split | Budget | Metric | Value | Source |",
         "|---|---|---|---|---|---|---|",
     ]
-    for r in runs:
+    subset = runs[:max_rows] if max_rows else runs
+    for r in subset:
         lines.append(
             f"| `{r['id']}` | {r.get('group') or '—'} | {r.get('split') or '—'} | {r.get('budget') or '—'} | `{r['metric']}` | `{r['value']}{r.get('unit', '')}` | `{r['source']}:{r['locator']}` |"
         )
     if not runs:
         lines.append("| *(no tabular/log metrics auto-parsed; inspect reader/*.md)* | — | — | — | — | — | — |")
+    elif max_rows and len(runs) > max_rows:
+        lines.append(f"| *(+{len(runs) - max_rows} more rows in `run_metrics.md`)* | — | — | — | — | — | — |")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -191,7 +208,7 @@ def scan_repro_gaps(ingested: Dict[str, Any], matrix: Dict[str, Any]) -> Dict[st
             return "mentioned_in_text (verify locator in reader)"
         return "not_found_in_indexed_materials"
 
-    checks = {
+    return {
         "software_environment": f"imports={libs[:8]}" if libs else has_any("software", r"python\s*\d|pytorch|tensorflow|cuda|instrument|firmware|软件|版本"),
         "hardware_or_instrument": has_any("hardware", r"\b(?:gpu|a100|v100|rtx|cpu|ram|spectrometer|hplc|nmr)\b|硬件|仪器"),
         "random_seeds": has_any("seeds", r"\bseed\b|随机种子"),
@@ -199,7 +216,6 @@ def scan_repro_gaps(ingested: Dict[str, Any], matrix: Dict[str, Any]) -> Dict[st
         "reproduction_command": has_any("command", r"\b(?:python3?|torchrun|bash|sh)\s+\S+|命令行|复现命令"),
         "dataset_and_splits": has_any("data_access", r"\b(?:train|val|validation|test|split|dataset|cohort)\b|数据集|划分"),
     }
-    return checks
 
 
 def render_repro_gap_md(checks: Dict[str, str], ingested: Dict[str, Any]) -> str:
@@ -210,4 +226,117 @@ def render_repro_gap_md(checks: Dict[str, str], ingested: Dict[str, Any]) -> str
         lines.extend(["", "## Ingestion Notes"])
         for iss in ingested["issues"]:
             lines.append(f"- `{iss['source']}` [{iss['code']}]: {iss['message']}")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def scan_failure_modes_and_provenance(
+    ingested: Dict[str, Any],
+    matrix: Dict[str, Any],
+    case_data: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """Pre-scan materials for Lu et al. (2026) failure modes (1/3/4/6) and provenance intake."""
+    case = case_data or {}
+    crashed_runs: List[Dict[str, Any]] = []
+    suspicious_stats: List[Dict[str, Any]] = []
+    negative_results: List[Dict[str, Any]] = []
+    source_negative_hints: List[Dict[str, Any]] = []
+    planned_vs_executed: List[Dict[str, Any]] = []
+    source_unexecuted_hints: List[Dict[str, Any]] = []
+
+    passages = ingested.get("passages", [])
+    runs = ingested.get("run_observations", [])
+
+    for p in passages:
+        txt = p.get("text", "")
+        src = p.get("path", "")
+        loc = p.get("locator", "")
+        kind = p.get("kind", "")
+        if kind in ("run_log", "line", "command", "jsonl") and _CRASH_RE.search(txt):
+            if not re.search(r"\b(?:0|zero|no|without)\s+errors?\b", txt, re.I):
+                crashed_runs.append({"source": src, "locator": loc, "excerpt": txt[:180]})
+        if _ZERO_VAR_RE.search(txt):
+            suspicious_stats.append({"kind": "zero_variance", "source": src, "locator": loc, "excerpt": txt[:140]})
+        if _NEG_RES_RE.search(txt):
+            source_negative_hints.append({"source": src, "locator": loc, "excerpt": txt[:180]})
+        if _UNEXECUTED_RE.search(txt):
+            source_unexecuted_hints.append({"source": src, "locator": loc, "excerpt": txt[:180]})
+
+    # Seed inventory (Mode 3)
+    obs_seeds: set[str] = set()
+    declared_counts: List[int] = []
+    for o in ingested.get("param_observations", []):
+        if _norm_param_name(o.get("name", "")) in ("seed", "seeds", "random_seed"):
+            for tok in re.findall(r"\b\d+\b", str(o.get("value", ""))):
+                obs_seeds.add(tok)
+    for p in passages:
+        for m in _SEED_LIST_RE.finditer(p.get("text", "")):
+            for tok in re.findall(r"\b\d+\b", m.group(1)):
+                obs_seeds.add(tok)
+        for m in _REPEAT_COUNT_RE.finditer(p.get("text", "")):
+            declared_counts.append(int(m.group(1)))
+
+    # Arm / ablation / budget fairness (Mode 4)
+    groups = sorted({str(r.get("group")) for r in runs if r.get("group")})
+    budgets_by_group = defaultdict(set)
+    for r in runs:
+        if r.get("group") and r.get("budget"):
+            budgets_by_group[str(r["group"])].add(str(r["budget"]))
+    budget_mismatches = []
+    distinct_budgets = sorted({b for s in budgets_by_group.values() for b in s})
+    if len(distinct_budgets) > 1:
+        budget_mismatches = [{"group": g, "budgets": sorted(bs)} for g, bs in budgets_by_group.items()]
+
+    # Pull inline structured provenance if case.json supplies it
+    for container in (case, case.get("inputs") if isinstance(case.get("inputs"), dict) else {}):
+        if isinstance(container.get("planned_vs_executed"), list):
+            for it in container["planned_vs_executed"]:
+                if isinstance(it, dict):
+                    planned_vs_executed.append(it)
+        if isinstance(container.get("negative_results"), list):
+            for it in container["negative_results"]:
+                negative_results.append(it if isinstance(it, dict) else {"finding": str(it)})
+
+    has_run_artifacts = bool(runs) or any(s.get("role") in ("run_log", "results_table") for s in ingested.get("sources", []))
+
+    return {
+        "schema_version": "writing-09-provenance-scan/v1",
+        "is_protocol_only": not has_run_artifacts and bool(planned_vs_executed or source_unexecuted_hints),
+        "mode_1_signals": {
+            "crashed_runs": crashed_runs[:20],
+            "suspicious_stats": suspicious_stats[:20],
+        },
+        "mode_3_seed_inventory": {
+            "observed_seeds": sorted(obs_seeds, key=lambda x: (len(x), x)),
+            "observed_seed_count": len(obs_seeds),
+            "declared_repeat_counts": sorted(set(declared_counts)),
+        },
+        "mode_4_fairness": {
+            "groups": groups,
+            "has_ablation_arm": any("ablat" in g.lower() or "w/o" in g.lower() or "without" in g.lower() for g in groups),
+            "budget_mismatches": budget_mismatches,
+        },
+        "planned_vs_executed": planned_vs_executed[:30],
+        "negative_results": negative_results[:30],
+        "source_unexecuted_hints": source_unexecuted_hints[:20],
+        "source_negative_hints": source_negative_hints[:20],
+    }
+
+
+def render_provenance_scan_md(scan: Dict[str, Any], is_zh: bool = False) -> str:
+    seeds = scan.get("mode_3_seed_inventory", {})
+    m1 = scan.get("mode_1_signals", {})
+    m4 = scan.get("mode_4_fairness", {})
+    lines = [
+        "## 5. Provenance & Lu (2026) Failure-Mode Pre-Scan",
+        f"- **Observed seeds** (`Mode 3`): `{seeds.get('observed_seeds') or []}` (count={seeds.get('observed_seed_count', 0)})",
+        f"- **Log error/crash signals** (`Mode 1`): {len(m1.get('crashed_runs', []))} | **Zero-variance stats**: {len(m1.get('suspicious_stats', []))}",
+        f"- **Arms & Fairness** (`Mode 4`): groups=`{m4.get('groups', [])}` | budget_mismatches={len(m4.get('budget_mismatches', []))}",
+        f"- **Planned/Skipped candidates** (`Mode 6`): {len(scan.get('planned_vs_executed', []))} | **Negative/null signals**: {len(scan.get('negative_results', []))}",
+    ]
+    for c in m1.get("crashed_runs", [])[:5]:
+        lines.append(f"  - `[Mode 1 crash]` `{c['source']}:{c['locator']}` — {c['excerpt']}")
+    for n in scan.get("negative_results", [])[:5]:
+        lines.append(f"  - `[Negative result]` {n.get('arm') or n.get('source', '')}: {n.get('finding') or n.get('excerpt', '')}")
+    for pve in scan.get("planned_vs_executed", [])[:5]:
+        lines.append(f"  - `[Planned/Executed]` `{pve.get('experiment', pve.get('id', '?'))}` executed={pve.get('executed')}: {pve.get('skip_reason') or pve.get('excerpt', '')}")
     return "\n".join(lines).rstrip() + "\n"

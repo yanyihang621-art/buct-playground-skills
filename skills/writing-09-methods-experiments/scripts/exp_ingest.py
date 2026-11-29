@@ -18,9 +18,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from doc_io import dehyphenate_lines, docx_passages, pdf_structured_read, read_text, write_json_atomic, write_text_lf
 from evidence import section_title_map, source_elements
-from pdf_utils import dehyphenate_lines, write_json_atomic, write_text_lf
-from source_readers import docx_passages, pdf_structured_read, read_text
 
 CONTROL_FILES = {"task.md", "challenge.json", "resources.yaml", "case.json"}
 CONTROL_KEYS = {

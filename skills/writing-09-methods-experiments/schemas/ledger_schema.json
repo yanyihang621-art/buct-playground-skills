@@ -16,6 +16,34 @@
         }
       }
     },
+    "planned_vs_executed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "experiment": {"type": "string"},
+          "executed": {"type": "boolean"},
+          "skip_reason": {"type": "string"},
+          "exit_status": {"type": "string"}
+        }
+      }
+    },
+    "negative_results": {"type": "array"},
+    "experiment_alignment": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {"type": "string"},
+          "claim_text": {"type": "string"},
+          "alignment_verdict": {
+            "type": "string",
+            "enum": ["ALIGNED", "OVERSTATED", "NOT_SUPPORTED_BY_PROVENANCE", "PROVENANCE_INSUFFICIENT"]
+          },
+          "rationale": {"type": "string"}
+        }
+      }
+    },
     "claim_evidence": {
       "type": "array",
       "items": {

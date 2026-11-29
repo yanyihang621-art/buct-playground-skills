@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Methods & Experiments deliverables: separate genuine blocking contradictions from advisory warnings."""
+"""Verify Methods & Experiments deliverables: block on genuine errors & failure modes, keep heuristics advisory."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List
 
-from evidence import IndexStore, check_numbers, normalize_text, verify as verify_quote
+from doc_io import write_json_atomic
+from evidence import IndexStore, check_numbers, verify as verify_quote
 from param_matrix import _norm_param_name
 from parameter_claims import (
     LINK,
@@ -23,7 +24,6 @@ from parameter_claims import (
     value_present,
     verify_derivations,
 )
-from pdf_utils import write_json_atomic
 
 TOPICS = {
     "steps": r"procedur|protocol|method|workflow|process|方法|步骤|工艺|操作|实施|流程|制备",
@@ -54,6 +54,49 @@ TEST_FOR_TUNING = re.compile(
     re.I,
 )
 OVERRIDE_CUE_RE = re.compile(r"\b(?:default|overrid(?:e|es|den)|cli|flag|argparse|baseline|prior)\b|默认|覆盖", re.I)
+
+_PAST_EXEC_RE = re.compile(
+    r"\b(?:was executed|were executed|was run|were run|we ran|we conducted|we evaluated|"
+    r"achieved|yielded|outperformed|observed an?|completed successfully)\b|"
+    r"已运行|已执行|已完成实验|测得|取得了",
+    re.I,
+)
+_PLANNED_QUAL_RE = re.compile(
+    r"\b(?:planned|pending|not run|not executed|skipped|omitted|scheduled|future|will be|to be|designed to)\b|"
+    r"计划|拟开展|未执行|尚未运行|跳过|预留|设计为",
+    re.I,
+)
+_POSITIVE_RES_RE = re.compile(
+    r"\b(?:significantly improved|statistically significant|outperformed|significantly higher|"
+    r"gains across all|consistent improvement)\b|显著提升|显著优于|具有显著优势|全面超越",
+    re.I,
+)
+_NEG_ACK_RE = re.compile(
+    r"\b(?:not significant|no significant|failed|null|negative|underperformed|did not improve|"
+    r"p\s*[=>]\s*0\.(?:0[5-9]|[1-9]\d*)|despite|however)\b|未显著|无显著|负结果|阴性|未达到",
+    re.I,
+)
+_CRASH_DISCLOSE_RE = re.compile(
+    r"\b(?:crash(?:ed)?|fail(?:ed|ure)?|error|oom|nan|abort(?:ed)?|non-zero exit)\b|崩溃|失败|报错|异常|终止",
+    re.I,
+)
+_SEED_CLAIM_RE = re.compile(
+    r"\b(\d+|two|three|four|five|ten)\s+(?:random\s+|independent\s+)?seeds?\b|"
+    r"(?:across|over|using|with)\s+(\d+|two|three|four|five|ten)\s+seeds?\b|"
+    r"(\d+)\s*[次个]\s*随机种子",
+    re.I,
+)
+_SEED_NON_ASSERT_RE = re.compile(
+    r"\b(?:whether|should|could|recommend|future|planned|confirm|question|instead of|need(?:s|ed)?|single|only 1)\b|"
+    r"是否|建议|确认|未来|拟|仅.*单",
+    re.I,
+)
+_WORD_NUMS = {"two": 2, "three": 3, "four": 4, "five": 5, "ten": 10}
+_UNDOC_PROCEDURES = (
+    "RandAugment", "AutoAugment", "Mixup", "CutMix", "SMOTE",
+    "CosineAnnealingLR", "LabelSmoothing", "Bonferroni", "Benjamini-Hochberg",
+    "Kruskal-Wallis", "Mann-Whitney U", "Shapiro-Wilk",
+)
 
 
 def _sections(text: str):
@@ -102,7 +145,6 @@ def _check_parameters(chapter: str, matrix: Dict[str, Any], warnings: list) -> t
                 tail = line[label.end():].lstrip()
                 link = LINK.match(tail)
                 rhs = tail[link.end():].lstrip("'\"")
-                # Skip when prose discusses an overridden default explicitly
                 pool = all_observed_vals if (status == "overridden_resolved" and OVERRIDE_CUE_RE.search(line)) else allowed_effective
                 if numeric:
                     token = TOKEN.match(rhs)
@@ -308,6 +350,156 @@ def _verify_claim_evidence(claims: list, index_store: IndexStore) -> tuple[list,
     return errors, verified
 
 
+def _check_provenance_and_failure_modes(
+    chapter_md: str,
+    ingested: Dict[str, Any],
+    ledger: Dict[str, Any],
+    prov_scan: Dict[str, Any],
+    warnings: list,
+) -> list[dict]:
+    """Enforce Lu et al. (2026) Modes 1/3/4/6, Experiment Provenance Intake, and Anti-Leakage Rule 5."""
+    must_fix: list[dict] = []
+    clauses = list(manuscript_clauses(chapter_md))
+    all_source_blob = "\n".join(p.get("text", "") for p in ingested.get("passages", []))
+
+    pve_list = list(ledger.get("planned_vs_executed") or []) + list(prov_scan.get("planned_vs_executed") or [])
+    neg_list = list(ledger.get("negative_results") or []) + list(prov_scan.get("negative_results") or [])
+
+    # 1. Mode 6 & Mode 1: Skipped (executed=false) or Crashed experiments claimed as clean executed runs
+    for item in pve_list:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("experiment") or item.get("name") or item.get("id") or "").strip()
+        if len(label) < 3:
+            continue
+        pat_label = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(label).replace(r"\_", r"[_ ]") + r"(?![A-Za-z0-9_])", re.I)
+        exit_st = str(item.get("exit_status") or "").casefold()
+        if item.get("executed") is False or str(item.get("status") or "").casefold() in ("skipped", "planned", "not_run"):
+            for lno, clause, _ in clauses:
+                if pat_label.search(clause) and _PAST_EXEC_RE.search(clause) and not _PLANNED_QUAL_RE.search(clause):
+                    must_fix.append({
+                        "check": "provenance_alignment",
+                        "reason": "unexecuted_experiment_claimed_as_run",
+                        "verdict": "NOT_SUPPORTED_BY_PROVENANCE",
+                        "experiment": label,
+                        "line": lno,
+                        "excerpt": clause[:180],
+                    })
+                    break
+        elif exit_st in ("failed", "crashed", "error"):
+            for lno, clause, _ in clauses:
+                if pat_label.search(clause) and (_PAST_EXEC_RE.search(clause) or _POSITIVE_RES_RE.search(clause)) and not _CRASH_DISCLOSE_RE.search(clause):
+                    must_fix.append({
+                        "check": "provenance_alignment",
+                        "reason": "crashed_run_cited_as_clean",
+                        "verdict": "NOT_SUPPORTED_BY_PROVENANCE",
+                        "experiment": label,
+                        "line": lno,
+                        "excerpt": clause[:180],
+                    })
+                    break
+
+    # 2. Negative-results contradiction check
+    neg_mentioned = False
+    for nr in neg_list:
+        if isinstance(nr, dict):
+            arm = str(nr.get("arm") or nr.get("factor") or nr.get("experiment") or "").strip()
+            finding = str(nr.get("finding") or nr.get("excerpt") or "").strip()
+        else:
+            arm, finding = "", str(nr)
+        if _NEG_ACK_RE.search(chapter_md):
+            neg_mentioned = True
+        if len(arm) >= 3:
+            pat_arm = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(arm).replace(r"\_", r"[_ ]") + r"(?![A-Za-z0-9_])", re.I)
+            for lno, clause, _ in clauses:
+                if pat_arm.search(clause):
+                    if _NEG_ACK_RE.search(clause):
+                        neg_mentioned = True
+                    elif _POSITIVE_RES_RE.search(clause):
+                        must_fix.append({
+                            "check": "provenance_alignment",
+                            "reason": "negative_result_contradicted",
+                            "verdict": "NOT_SUPPORTED_BY_PROVENANCE",
+                            "arm": arm,
+                            "line": lno,
+                            "excerpt": clause[:180],
+                        })
+                        break
+
+    if neg_list and not neg_mentioned:
+        warnings.append({
+            "check": "negative_result_visibility",
+            "reason": "negative_result_visibility",
+            "count": len(neg_list),
+            "message": "Source materials contain negative/null results; ensure Results/Limitations disclose them.",
+        })
+
+    # 3. Mode 3: Seed-count overclaim check
+    seed_inv = prov_scan.get("mode_3_seed_inventory", {})
+    obs_seeds = seed_inv.get("observed_seeds") or []
+    declared_counts = seed_inv.get("declared_repeat_counts") or []
+    if obs_seeds:
+        for lno, clause, _ in clauses:
+            if _SEED_NON_ASSERT_RE.search(clause):
+                continue
+            for m in _SEED_CLAIM_RE.finditer(clause):
+                raw_n = m.group(1) or m.group(2) or m.group(3)
+                n_claimed = int(raw_n) if raw_n.isdigit() else _WORD_NUMS.get(raw_n.lower(), 0)
+                if n_claimed >= 2 and len(obs_seeds) < n_claimed and not any(c >= n_claimed for c in declared_counts):
+                    must_fix.append({
+                        "check": "provenance_alignment",
+                        "reason": "seed_count_overclaimed",
+                        "verdict": "OVERSTATED",
+                        "claimed_seeds": n_claimed,
+                        "observed_seeds": obs_seeds,
+                        "line": lno,
+                        "excerpt": clause[:180],
+                    })
+                    break
+
+    # 4. 4-level explicit experiment_alignment verdicts
+    for ea in ledger.get("experiment_alignment") or []:
+        if not isinstance(ea, dict):
+            continue
+        verdict = str(ea.get("alignment_verdict") or ea.get("verdict") or "").upper()
+        if verdict in ("OVERSTATED", "NOT_SUPPORTED_BY_PROVENANCE"):
+            must_fix.append({
+                "check": "provenance_alignment",
+                "reason": "experiment_alignment_failed",
+                "verdict": verdict,
+                "experiment_id": ea.get("experiment_id", ""),
+                "claim": str(ea.get("claim_text") or ea.get("claim") or "")[:120],
+            })
+        elif verdict == "PROVENANCE_INSUFFICIENT":
+            warnings.append({
+                "check": "provenance_alignment",
+                "reason": "provenance_insufficient",
+                "experiment_id": ea.get("experiment_id", ""),
+                "message": "Provenance insufficient for definitive claim verdict; keep author_question explicit.",
+            })
+
+    # 5. Advisory failure-mode & Anti-Leakage Rule 5 warnings (NEVER block!)
+    m1 = prov_scan.get("mode_1_signals", {})
+    if m1.get("suspicious_stats"):
+        warnings.append({"check": "mode_1", "reason": "mode1_suspicious_zero_variance", "items": m1["suspicious_stats"][:5]})
+    if m1.get("crashed_runs"):
+        warnings.append({"check": "mode_1", "reason": "mode1_run_error_signal", "items": m1["crashed_runs"][:5]})
+    m4 = prov_scan.get("mode_4_fairness", {})
+    if m4.get("budget_mismatches"):
+        warnings.append({"check": "mode_4", "reason": "mode4_ablation_or_budget_hint", "budget_mismatches": m4["budget_mismatches"]})
+
+    for proc in _UNDOC_PROCEDURES:
+        if re.search(rf"\b{re.escape(proc)}\b", chapter_md, re.I) and not re.search(rf"\b{re.escape(proc)}\b", all_source_blob, re.I):
+            warnings.append({
+                "check": "anti_leakage_rule_5",
+                "reason": "mode6_undocumented_procedure_hint",
+                "procedure": proc,
+                "message": f"'{proc}' appears in prose but was not found in indexed materials; verify against Anti-Leakage Rule 5.",
+            })
+
+    return must_fix
+
+
 def verify_methods(
     chapter_md: str,
     ingested: Dict[str, Any],
@@ -316,6 +508,7 @@ def verify_methods(
     index_store: IndexStore,
     *,
     task_mode: str = "full_methods_exp",
+    provenance_scan: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     must_fix: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
@@ -325,27 +518,22 @@ def verify_methods(
     if PLACEHOLDER_RE.search(chapter_md):
         must_fix.append({"check": "completeness", "reason": "unresolved_placeholder"})
 
-    # 1. Parameter prose contradictions
     p_errs, p_metrics = _check_parameters(chapter_md, matrix, warnings)
     must_fix.extend(p_errs)
 
-    # 2. Derivation arithmetic check
     deriv_errs = verify_derivations(ledger.get("derivations") or [], index_store=index_store)
     for de in deriv_errs:
         must_fix.append({"check": "derivations", **de})
 
-    # 3. Claim evidence verification via IndexStore (with anchor relocation)
     ev_errs, verified_claims = _verify_claim_evidence(ledger.get("claim_evidence") or [], index_store)
     must_fix.extend(ev_errs)
 
-    # 4. Dataset version / split contradictions
     datasets = list(ledger.get("datasets") or [])
     for item in ingested.get("sections_raw", {}).get("datasets", []):
         if isinstance(item.get("value"), dict):
             datasets.append(item["value"])
     must_fix.extend(_check_datasets(chapter_md, datasets))
 
-    # 5. Test set tuning leakage & negation flips
     setup_obs = ingested.get("setup_obs", {})
     setup_stmts = [str(x["value"]) for k in ("train_protocol", "val_protocol", "test_protocol") for x in setup_obs.get(k, [])]
     prose_passages = [p["text"] for p in ingested.get("passages", []) if p.get("kind") in ("protocol_or_draft", "docx", "block", "line", "structured")]
@@ -361,9 +549,11 @@ def verify_methods(
                 })
     lim_stmts = [str(item["value"]) for item in ingested.get("sections_raw", {}).get("limitations", []) if isinstance(item.get("value"), str)]
     must_fix.extend(_changed_negation(chapter_md, lim_stmts + setup_stmts + prose_passages))
-
-    # 6. Swapped experimental group metrics
     must_fix.extend(_check_swapped_arms(chapter_md, ingested.get("run_observations", [])))
+
+    # Provenance & Lu (2026) Failure Modes 1/3/4/6
+    prov_scan = provenance_scan or {}
+    must_fix.extend(_check_provenance_and_failure_modes(chapter_md, ingested, ledger, prov_scan, warnings))
 
     # Advisory warnings only (NEVER cause partial!)
     secs = _sections(chapter_md)
@@ -384,7 +574,6 @@ def verify_methods(
             if not (in_sec or in_prose):
                 warnings.append({"check": "six_element_coverage", "reason": "six_element_coverage_hint", "topic": topic})
 
-    # Optional advisory check of prose numbers vs indexed sources + derivations
     ev_texts = [p["text"] for p in ingested.get("passages", [])]
     ev_texts.extend(str(d.get("value", "")) for d in (ledger.get("derivations") or []) if isinstance(d, dict))
     ungrounded_nums = check_numbers(chapter_md, ev_texts)
@@ -404,10 +593,11 @@ def verify_methods(
         "train_val_test_separation": not any(m["check"] == "train_val_test_separation" for m in must_fix),
         "negation_fidelity": not any(m["check"] == "negation_fidelity" for m in must_fix),
         "run_comparison_fidelity": not any(m["check"] == "run_comparison_fidelity" for m in must_fix),
+        "provenance_alignment": not any(m["check"] == "provenance_alignment" for m in must_fix),
     }
 
     return {
-        "schema_version": "writing-09-qa/v2",
+        "schema_version": "writing-09-qa/v3",
         "passed": len(must_fix) == 0,
         "checks": checks,
         "must_fix": must_fix,
@@ -433,8 +623,10 @@ def main() -> int:
     ingested = json.loads((args.work / "ingested.json").read_text(encoding="utf-8-sig"))
     matrix = json.loads((args.work / "parameter_matrix.json").read_text(encoding="utf-8-sig"))
     index_entries = json.loads((args.work / "index.json").read_text(encoding="utf-8-sig"))
+    prov_file = args.work / "provenance_scan.json"
+    prov_scan = json.loads(prov_file.read_text(encoding="utf-8-sig")) if prov_file.is_file() else {}
     ledger = json.loads(args.ledger.read_text(encoding="utf-8-sig")) if args.ledger and args.ledger.is_file() else {}
-    rep = verify_methods(args.draft.read_text(encoding="utf-8-sig"), ingested, matrix, ledger, IndexStore(index_entries))
+    rep = verify_methods(args.draft.read_text(encoding="utf-8-sig"), ingested, matrix, ledger, IndexStore(index_entries), provenance_scan=prov_scan)
     write_json_atomic(args.out, rep)
     print(json.dumps({"passed": rep["passed"], "must_fix": len(rep["must_fix"]), "warnings": len(rep["warnings"])}))
     return 0 if rep["passed"] else 1

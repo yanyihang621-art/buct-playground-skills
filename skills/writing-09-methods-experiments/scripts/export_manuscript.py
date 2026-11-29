@@ -15,8 +15,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from doc_io import write_text_lf
 from output_contract import contract_specs
-from pdf_utils import write_text_lf
 
 EXT = re.compile(r"(?<![a-z0-9])(docx|pdf|tex|png|md)(?![a-z0-9])", re.I)
 

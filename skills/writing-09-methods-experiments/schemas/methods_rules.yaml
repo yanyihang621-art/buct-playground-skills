@@ -20,6 +20,16 @@ mandatory_repro_fields:
   - "repeats"
   - "command"
   - "dataset_version"
+alignment_verdicts:
+  - "ALIGNED"
+  - "OVERSTATED"
+  - "NOT_SUPPORTED_BY_PROVENANCE"
+  - "PROVENANCE_INSUFFICIENT"
+lu2026_failure_modes:
+  - "Mode 1: Implementation bug / crashed run / zero-variance error bars"
+  - "Mode 3: Hallucinated result / CSV or seed-count mismatch"
+  - "Mode 4: Shortcut reliance / incidental ablation / mismatched budget"
+  - "Mode 6: Methodology fabrication / unexecuted past-tense / undocumented steps"
 banned_generic_limitations:
   - "there is still room for improvement"
   - "we leave .* for future work"

@@ -7,6 +7,28 @@
       "splits": ""
     }
   ],
+  "planned_vs_executed": [
+    {
+      "experiment": "",
+      "executed": true,
+      "skip_reason": "",
+      "exit_status": "ok"
+    }
+  ],
+  "negative_results": [
+    {
+      "arm": "",
+      "finding": ""
+    }
+  ],
+  "experiment_alignment": [
+    {
+      "experiment_id": "",
+      "claim_text": "",
+      "alignment_verdict": "ALIGNED|OVERSTATED|NOT_SUPPORTED_BY_PROVENANCE|PROVENANCE_INSUFFICIENT",
+      "rationale": ""
+    }
+  ],
   "claim_evidence": [
     {
       "claim": "",

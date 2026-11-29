@@ -43,6 +43,19 @@ banned_colloquial_or_hype_zh:
   - "彻底解决"
   - "非常完美"
 
+claim_strength_ladder:
+  1_suggestive: ["may suggest", "might suggest", "could suggest", "is consistent with", "appear to", "seem to", "tentative", "preliminary", "可能提示", "与.*一致", "初步表明"]
+  2_correlational: ["is associated with", "associated with", "relates to", "related to", "correlates with", "correlated with", "coincided with", "accompanied by", "相关", "关联", "伴随"]
+  3_predictive: ["predicts", "predicted", "predictive of", "预测", "预示"]
+  4_contributory: ["contributes to", "contributed to", "有助于", "促进"]
+  5_effectual: ["affects", "affected", "influences", "influenced", "leads to", "led to", "shapes", "drives", "drove", "影响", "导致", "驱动"]
+  6_causal_definitive: ["causes", "caused", "determines", "determined", "proves", "proved", "proven", "demonstrates that", "establishes that", "引起", "诱发", "决定", "归因于", "证明"]
+
+protected_hedge_categories:
+  - "epistemic_hedges"
+  - "reflexivity_markers"
+  - "temporal_disambiguation"
+
 hedging_tiers:
   tentative: ["may", "might", "could", "suggest", "suggests", "suggested", "indicate", "indicates", "likely", "appear to", "plausible", "tend to", "可能", "或许", "提示", "倾向于", "初步表明"]
   moderate: ["show", "shows", "showed", "demonstrate", "demonstrates", "support", "supports", "consistent with", "observed", "表明", "显示", "支持", "观测到"]

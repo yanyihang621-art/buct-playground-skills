@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
 import json
 import re
@@ -12,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 from export_docx import read_docx
-from pdf_utils import dehyphenate_lines
+from pdf_reader import dehyphenate_lines, extract_pdf_rows
 
 
 TEXT = {".txt", ".tex", ".md", ".markdown", ".rst"}
@@ -51,96 +50,9 @@ def _decode(data: bytes) -> str:
 
 
 def _pdf_rows(path: Path, issues: list, source: str, primary: bool, parse_work_dir: Path | None = None, ocr_mode: str = "auto"):
-    """Extract column-aware reading-order paragraphs and inline tables via parse_pdf, with fallback."""
-    try:
-        from parse_pdf import run_parse_pipeline
-        stage = (parse_work_dir or path.parent / ".parsed") / hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:10]
-        doc = run_parse_pipeline(path, stage, ocr_mode=ocr_mode, save_crops=False)
-        diag = doc.get("diagnostics", {})
-        if diag.get("encrypted"):
-            issues.append({"code": "encrypted_pdf", "source": source, "blocking": primary,
-                           "message": "Encrypted PDF requires a password."})
-            return []
-        if diag.get("corrupt"):
-            issues.append({"code": "unreadable_material", "source": source, "blocking": primary,
-                           "message": "Corrupt or unreadable PDF."})
-            return []
-        for u in doc.get("uncertainties", []):
-            issues.append({
-                "code": u.get("code", "pdf_uncertainty"),
-                "source": source,
-                "pages": u.get("pages", []),
-                "blocking": False,
-                "message": u.get("message", ""),
-            })
-        tables_by_id = {t["table_id"]: t for t in doc.get("tables", []) if t.get("table_id")}
-        emitted_tables: set[str] = set()
-        rows = []
-        for blk in doc.get("blocks", []):
-            role = blk.get("role", "body")
-            page = blk.get("page")
-            anchor = blk.get("block_id") or "blk"
-            if role == "table_ref":
-                tid = blk.get("table_id")
-                tab = tables_by_id.get(tid) if tid else None
-                if tab and tid not in emitted_tables:
-                    emitted_tables.add(tid)
-                    cap = tab.get("caption") or tab.get("label")
-                    if cap:
-                        rows.append((cap, {"location": f"p.{page} ({tid} caption)", "page": page, "anchor": tid}))
-                    md = tab.get("markdown") or ""
-                    for ln in md.splitlines():
-                        if ln.strip():
-                            rows.append((ln.strip(), {"location": f"p.{page} ({tid})", "page": page, "anchor": tid}))
-                    continue
-            raw_txt = blk.get("structured_text") or blk.get("text") or ""
-            clean = dehyphenate_lines(raw_txt.splitlines())[0]
-            if role == "heading" and not clean.startswith("#"):
-                clean = "## " + clean
-            for part in clean.splitlines():
-                part = part.strip()
-                if part:
-                    rows.append((part, {"location": f"p.{page} ({anchor})", "page": page, "anchor": anchor}))
-        for tab in doc.get("tables", []):
-            tid = tab.get("table_id")
-            if tid and tid not in emitted_tables:
-                pages = tab.get("pages") or [None]
-                page = pages[0]
-                if tab.get("caption"):
-                    rows.append((tab["caption"], {"location": f"p.{page} ({tid} caption)", "page": page, "anchor": tid}))
-                for ln in (tab.get("markdown") or "").splitlines():
-                    if ln.strip():
-                        rows.append((ln.strip(), {"location": f"p.{page} ({tid})", "page": page, "anchor": tid}))
-        if rows:
-            return rows
-    except Exception as exc:
-        if "password" in str(exc).lower() or "encrypted" in str(exc).lower():
-            issues.append({"code": "encrypted_pdf", "source": source, "blocking": primary, "message": str(exc)})
-            return []
-
-    # Fallback: pypdf or pdftotext
-    try:
-        from pypdf import PdfReader
-        reader = PdfReader(str(path))
-        if reader.is_encrypted:
-            raise ValueError("Encrypted PDF requires a password.")
-        pages = [page.extract_text() or "" for page in reader.pages]
-    except ImportError:
-        tool = shutil.which("pdftotext")
-        if not tool:
-            raise RuntimeError("PDF requires PyMuPDF, pypdf or pdftotext.")
-        result = subprocess.run([tool, "-layout", "-enc", "UTF-8", str(path), "-"],
-                                check=True, timeout=30, capture_output=True)
-        pages = result.stdout.decode("utf-8", errors="replace").removesuffix("\f").split("\f")
-    rows = []
-    for page_no, contents in enumerate(pages, 1):
-        if not contents.strip():
-            issues.append({"code": "pdf_page_without_text", "source": source, "page": page_no,
-                           "blocking": False, "message": "Inspect the page image or use OCR."})
-        for line_no, text in enumerate(dehyphenate_lines(contents.splitlines())[0].splitlines(), 1):
-            if text.strip():
-                rows.append((text.strip(), {"location": f"p.{page_no}, line {line_no}", "page": page_no}))
-    return rows
+    """Extract column-aware reading-order paragraphs and tables via lightweight pdf_reader."""
+    _ = (parse_work_dir, ocr_mode)
+    return extract_pdf_rows(path, issues, source, primary)
 
 
 def _read_rows(path: Path, issues: list, source: str, primary: bool, parse_work_dir: Path | None = None, ocr_mode: str = "auto"):
