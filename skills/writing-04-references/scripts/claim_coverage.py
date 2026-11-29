@@ -28,6 +28,78 @@ REPORT = re.compile(r"\b(?:studies|researchers|previous(?:ly)?|literature|report
                     r"correlat\w*|causes?|predict\w*|suggest\w*|compared|significantly|outperform\w*)\b|"
                     r"(?:既往|研究表明|已有研究|据报道|有研究|文献报道|显著|优于|相关|导致|证实|发现)", re.I)
 SELF = re.compile(r"\b(?:we|our)\b|(?:我们|本研究|本文|本实验)", re.I)
+DEFINITION_CUES = (
+    "is defined as", "refers to", "we define", "for the purposes of", "defined here as",
+    "定义为", "是指", "所谓", "本文定义", "简称",
+)
+UNCITED_EMPIRICAL_VERBS = frozenset({
+    "showed", "demonstrated", "observed", "proved", "confirmed", "found", "reported",
+    "achieved", "outperformed", "indicated", "revealed",
+})
+UNCITED_FUZZY_QUANTS = frozenset({"most", "several", "two-thirds", "majority", "numerous"})
+UNCITED_ZH_CUES = re.compile(r"(?:表明|证实|发现|观察到|报道|显示|超过半数|半数以上|三分之二|大多数|若干)")
+ANY_CITE_MARKER = re.compile(
+    r"\[(?:@|CITE:)[^\]\n]+\]"
+    r"|\\(?:cite|parencite|textcite|autocite)\w*(?:\[[^\]\n]*\]){0,2}\{[^}\n]+\}"
+    r"|(?<![A-Za-z0-9_\\])\[\d+(?:\s*[-–—,]\s*\d+)*\]"
+    r"|[(（][^()（）]{2,90}(?:18|19|20)\d{2}[a-z]?[)）]"
+)
+_NUM_QUANT = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|％)|\b\d+(?:\.\d+)?\s+of\s+\d+\b|\b\d+(?:\.\d+)*\b")
+_SEC_CUE_LEFT = re.compile(r"(?:(?:section|chapter|figure|table|fig\.|tbl\.|step|appendix|eq\.|equation|§)\s*$|第\s*$|表\s*$|图\s*$|节\s*$|章\s*$|式\s*$)", re.I)
+_VER_CUE_LEFT = re.compile(r"v\s*$", re.I)
+
+
+def _is_guarded_bare_number(sentence: str, match_text: str, match_start: int) -> bool:
+    """4-layer guard rejecting 4-digit years, version triples, section/table cues, and left-attached tokens."""
+    if re.fullmatch(r"(?:19|20)\d{2}", match_text):
+        return True
+    if re.fullmatch(r"\d+(?:\.\d+){2,}", match_text):
+        return True
+    left = sentence[max(0, match_start - 24):match_start]
+    if _SEC_CUE_LEFT.search(left):
+        return True
+    if re.fullmatch(r"\d+\.\d+", match_text) and _VER_CUE_LEFT.search(left):
+        return True
+    if match_start > 0:
+        if sentence[match_start - 1] == "." and re.search(r"\d+\.$", left):
+            return True
+        if "." in match_text and sentence[match_start - 1].isspace():
+            idx = match_start - 1
+            while idx > 0 and sentence[idx].isspace():
+                idx -= 1
+            if sentence[idx] == "." and re.search(r"\d+\.$", sentence[max(0, idx + 1 - 24):idx + 1]):
+                return True
+    return False
+
+
+def detect_uncited_assertion(clause_text: str, *, has_local_citation: bool = False, adjacent_text: str = "") -> tuple[bool, list[str], str]:
+    """D4-c 3-condition detector + 4-layer false-positive guard for uncited factual/quantitative assertions."""
+    lowered = clause_text.lower()
+    if any(cue in lowered for cue in DEFINITION_CUES):
+        return False, [], "definitional"
+    if has_local_citation or (adjacent_text and ANY_CITE_MARKER.search(adjacent_text)):
+        return False, [], "covered_by_citation_window"
+
+    found: list[tuple[int, str]] = []
+    for m in _NUM_QUANT.finditer(clause_text):
+        tok = m.group(0)
+        if "%" not in tok and "％" not in tok and " of " not in tok:
+            if _is_guarded_bare_number(clause_text, tok, m.start()):
+                continue
+        found.append((m.start(), tok))
+    triggers = UNCITED_EMPIRICAL_VERBS | UNCITED_FUZZY_QUANTS
+    for m in re.finditer(r"[A-Za-z][A-Za-z-]*", clause_text):
+        w = m.group(0).lower()
+        if w in triggers:
+            found.append((m.start(), w))
+    for m in UNCITED_ZH_CUES.finditer(clause_text):
+        found.append((m.start(), m.group(0)))
+
+    found.sort(key=lambda pair: pair[0])
+    tokens = list(dict.fromkeys(tok for _, tok in found))
+    if not tokens:
+        return False, [], "no_quantifier_or_empirical_verb"
+    return True, tokens, "uncited_assertion"
 STOP = set("""a an and the or for at as with from over under can could could was were are is did do had has have by when in on to of
 these this that results result study studies found used using research whereas reported previously showed shows indicate also measured
 increased increase increases higher decreased decrease reduced reduction lower increased significantly than but while manuscript paragraph""".split())
@@ -295,7 +367,9 @@ def analyze_claim_coverage(manuscript_text, canonical_library, citation_map, *, 
         if not line.strip("-:| "):
             continue
         spans = literal + [(m["start"],m["end"]) for m in markers]
-        for a,b in clauses(line,spans):
+        span_list = list(clauses(line, spans))
+        block_candidates = []
+        for c_idx, (a, b) in enumerate(span_list):
             local = [m for m in markers if a <= m["start"] < b]
             masked = list(line[a:b])
             for start,end in spans:
@@ -305,6 +379,14 @@ def analyze_claim_coverage(manuscript_text, canonical_library, citation_map, *, 
             if len(re.findall(r"[^\W_]",stripped)) < 5:
                 continue
             keys = list(dict.fromkeys(k for m in local for k in m["cite_keys"]))
+            prev_text = line[span_list[c_idx - 1][0]:span_list[c_idx - 1][1]] if c_idx > 0 else ""
+            next_text = line[span_list[c_idx + 1][0]:span_list[c_idx + 1][1]] if c_idx + 1 < len(span_list) else ""
+            # Restrict adjacent-clause window to clauses separated without a hard sentence break or in immediate line window
+            adj_parts = []
+            if prev_text and not re.search(r"[。！？!?]\s*$", prev_text.strip()):
+                adj_parts.append(prev_text)
+            if next_text and not re.search(r"[。！？!?]\s*$", line[a:b].strip()):
+                adj_parts.append(next_text)
             cues = []
             if quantities(stripped):
                 cues.append("quantified_result")
@@ -314,8 +396,15 @@ def analyze_claim_coverage(manuscript_text, canonical_library, citation_map, *, 
                 cues.append("direction_or_negation")
             if SELF.search(stripped):
                 cues.append("check_author_own_material")
-            priority = ("cited_scope" if keys else "author_result_or_method" if "check_author_own_material" in cues
-                        else "inspect_missing_citation" if cues else "read_in_context")
+            uncited_hit, trig_tokens, uncited_reason = detect_uncited_assertion(
+                line[a:b], has_local_citation=bool(keys), adjacent_text=" ".join(adj_parts),
+            )
+            priority = (
+                "cited_scope" if keys
+                else "author_result_or_method" if "check_author_own_material" in cues
+                else "inspect_missing_citation" if (uncited_hit or ("quantified_result" in cues and cues and uncited_reason not in ("definitional", "covered_by_citation_window")))
+                else "read_in_context"
+            )
             n = first + line.count("\n", 0, a)
             col = a - line.rfind("\n", 0, a)
             end_line = first + line.count("\n", 0, b)
@@ -324,9 +413,13 @@ def analyze_claim_coverage(manuscript_text, canonical_library, citation_map, *, 
                    "start_column":col, "end_column_inclusive":end_col,
                    "section":section,"quote":line[a:b],"triage":priority,"signals":cues,
                    "markers":[{k:v for k,v in m.items() if k not in ("start","end")} for m in local]}
+            if trig_tokens and priority == "inspect_missing_citation":
+                row["uncited_trigger_tokens"] = trig_tokens
+            elif not keys and uncited_reason in ("definitional", "covered_by_citation_window"):
+                row["uncited_suppression_reason"] = uncited_reason
             if paragraph_by_line:
                 row["word_paragraph"] = paragraph_by_line[n - 1]
-            if keys or cues:
+            if keys or (cues and priority != "read_in_context"):
                 row["source_candidates"] = select_evidence(stripped,keys,index)
             positions = []
             for marker in markers:
@@ -341,7 +434,8 @@ def analyze_claim_coverage(manuscript_text, canonical_library, citation_map, *, 
                 row[adjacency] = {"occurrence_index":other["occurrence_index"],"tag":other["tag"],"line":other["line"]}
             if priority == "inspect_missing_citation" and stripped in line and line.count(stripped) == 1:
                 row["insertion_anchor"] = {"line":n,"target_phrase":stripped}
-            rows.append(row)
+            block_candidates.append(row)
+        rows.extend(block_candidates)
     return {"schema_version":"writing-04-clause-audit/v1","manuscript_source":manuscript_source,
             "coordinate_system":"1-based Unicode code point line and columns in the supplied manuscript text",
             "marker_field":marker_field,"unlocated_occurrence_indices":unmatched,

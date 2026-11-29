@@ -80,10 +80,8 @@ def main() -> int:
             raise FileNotFoundError(f"PDF not found: {pdf_path}")
         page_no = int(args.render_page[1])
         out_png = args.out_png or (work / f"page_{page_no:03d}.png")
-        out_png.parent.mkdir(parents=True, exist_ok=True)
-        import fitz
-        with fitz.open(pdf_path) as doc:
-            doc[page_no - 1].get_pixmap(dpi=150, alpha=False).save(str(out_png))
+        from pdf_reader import render_pdf_page
+        render_pdf_page(pdf_path, page_no, out_png)
         print(json.dumps({"rendered": str(out_png), "page": page_no}, ensure_ascii=False))
         return 0
 

@@ -17,16 +17,22 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from build_evidence import apply_contract, project_contract_result
-from build_latex_result import run_latex_pipeline
 from compile_check import run_compile_check
 from compile_latex import compile_latex_project
 from finalize import run_finalize
+from lint_and_fix_tex import lint_and_fix_project
 from manuscript_checks import check_manuscript
 from parse_tex_log import parse_tex_logs
 from prepare import run_prepare
 from prepare_case import pdf_text, stage
 from tex_utils import write_json_atomic, write_text_lf
 from verify_manuscript import verify
+
+
+def _run_pipeline(inp: Path, work: Path, out: Path, *, case_path: Path | None = None, report_path: Path | None = None) -> Dict[str, Any]:
+    cp = case_path or (inp / "case.json")
+    run_prepare(inp, cp, work, out, skip_baseline_compile=True)
+    return run_finalize(case_path=cp, work_dir=work, out_dir=out, report_path=report_path)
 
 
 def _l1_clean_bibtex_and_repro(root: Path) -> Dict[str, Any]:
@@ -158,7 +164,7 @@ XeLaTeX deterministic build verification with UTF-8 punctuation --- em-dash and 
     write_text_lf(inp / "unicode.tex", tex)
     case_p = inp / "case.json"
     write_json_atomic(case_p, {"case_id": "l3_xelatex", "main_tex": "unicode.tex"})
-    r3 = run_latex_pipeline(inp, root / "work", root / "output", case_path=case_p)
+    r3 = _run_pipeline(inp, root / "work", root / "output", case_path=case_p)
     ok = r3["result"]["status"] in ("completed", "success") and r3["manifest"]["engine"] == "xelatex" and r3["result"]["metrics"]["page_count"] >= 1
     return {"passed": ok}
 
@@ -169,8 +175,8 @@ def _l4_missing_cls_honest_failure(root: Path) -> Dict[str, Any]:
     write_text_lf(inp / "fail.tex", "\\documentclass{nonexistent_journal_2099}\n\\begin{document}\nHello.\n\\end{document}\n")
     case_p = inp / "case.json"
     write_json_atomic(case_p, {"case_id": "l4_missing_cls", "main_tex": "fail.tex", "render_previews": False})
-    r4 = run_latex_pipeline(inp, root / "work", root / "output", case_path=case_p)
-    ok = r4["result"]["status"] == "failed" and r4["result"]["metrics"]["page_count"] == 0 and len(r4["result"]["uncertainties"]) >= 1
+    r4 = _run_pipeline(inp, root / "work", root / "output", case_path=case_p)
+    ok = r4["result"]["case_status"] == "failed" and r4["result"]["status"] in ("failed", "unable") and r4["result"]["metrics"]["page_count"] == 0 and len(r4["result"]["uncertainties"]) >= 1
     return {"passed": ok}
 
 
@@ -342,8 +348,73 @@ def _compare_baseline(l2_fin: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _l11_ars_latex_guards_and_diff_preservation(root: Path) -> Dict[str, Any]:
+    proj = root / "lint_proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    bad_tex = (
+        "\\documentclass[man,12pt]{apa7}\n"
+        "\\usepackage{xurl}\n"
+        "\\usepackage{hyperref}\n"
+        "\\usepackage{biblatex}\n"
+        "\\usepackage{longtable}\n"
+        "\\begin{document}\n"
+        "See \\citep{foo}.\n"
+        "\\begin{longtable}{p{0.50\\linewidth}p{0.50\\linewidth}}\n"
+        "A & B \\\\\n"
+        "\\end{longtable}\n"
+        "\\end{document}\n"
+    )
+    write_text_lf(proj / "bad.tex", bad_tex)
+    lint_res = lint_and_fix_project(proj, "bad.tex", apply_fixes=False)
+    rules_found = {it.get("rule") for it in lint_res.get("static_issues", [])}
+    expected_rules = {"apa7_man_raggedright", "xurl_before_hyperref", "natbib_biblatex_mismatch", "longtable_tabcolsep_overflow"}
+    ok_lint = expected_rules.issubset(rules_found) and all(
+        it.get("severity") == "advisory" for it in lint_res.get("static_issues", []) if it.get("rule") in expected_rules
+    )
+
+    # Provenance separation + untouched file preservation in multi-file project
+    inp = root / "multi_inp"
+    (inp / "sections").mkdir(parents=True, exist_ok=True)
+    write_text_lf(inp / "main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{sections/a}\n\\input{sections/b}\n\\end{document}\n")
+    write_text_lf(inp / "sections" / "a.tex", "Section A keeps 42.5 mg/L unchanged.\n")
+    write_text_lf(inp / "sections" / "b.tex", "Section B needs fix 91.8% here.\n")
+    write_text_lf(inp / "notes.txt", "Measured 91.8% at 573 K.")
+    case_p = inp / "case.json"
+    write_json_atomic(case_p, {"case_id": "l11_guards", "main_tex": "main.tex"})
+    work, out = root / "work", root / "output"
+    run_prepare(inp, case_p, work, out, skip_baseline_compile=True)
+    b_path = work / "project" / "sections" / "b.tex"
+    write_text_lf(b_path, "Section B fixed 91.8\\% here.\n")
+    write_json_atomic(work / "report.json", {
+        "source_mapping": [
+            {
+                "source": "notes.txt", "source_quote": "91.8%",
+                "target": "sections/b.tex", "target_quote": r"91.8\%",
+                "pdf_quote": "91.8%", "explanation": "Verified conversion rate.",
+            },
+            {
+                "source": "absent_appendix.pdf", "source_status": "source_missing",
+                "target": "sections/a.tex",
+                "explanation": "External appendix not supplied in input; kept untouched as advisory.",
+            },
+        ],
+        "task_checks": [{"requirement": "Preserve untouched section and separate source_missing", "status": "passed", "evidence": "main.pdf p.1"}],
+    })
+    fin = run_finalize(case_path=case_p, work_dir=work, out_dir=out)
+    ev = json.loads((out / "evidence_checks.json").read_text(encoding="utf-8"))
+    ev_states = [c.get("evidence_state") for c in ev.get("checks", [])]
+    di = fin["result"]["verification"].get("diff_integrity", {})
+    ok_prov = (
+        fin["result"]["status"] == "success"
+        and "verified_exact_match" in ev_states
+        and "source_missing" in ev_states
+        and di.get("untouched_files_preserved", 0) >= 2
+    )
+    return {"passed": ok_lint and ok_prov, "rules": sorted(rules_found & expected_rules), "evidence_states": ev_states, "diff_integrity": di}
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run real TeX compilation 10-suite self-tests for writing-13-latex.")
+    parser = argparse.ArgumentParser(description="Run real TeX compilation 11-suite self-tests for writing-13-latex.")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--compare-baseline", action="store_true")
     args = parser.parse_args()
@@ -383,6 +454,7 @@ def main() -> int:
     l8 = {"passed": all(l8_sub.values()), "checks": l8_sub}
     l9 = _l9_nested_project_and_idempotent_prepare(root / "l9")
     l10 = _l10_worked_example_and_placeholder_guard(root / "l10")
+    l11 = _l11_ars_latex_guards_and_diff_preservation(root / "l11")
 
     suites = {
         "l1_clean_bibtex_repro": {"passed": l1["passed"]},
@@ -395,6 +467,7 @@ def main() -> int:
         "l8_closed_contract_status_enum": l8,
         "l9_nested_idempotent_prepare": l9,
         "l10_worked_example_placeholders": l10,
+        "l11_ars_latex_guards_and_diff_preservation": l11,
     }
     all_ok = all(v["passed"] for v in suites.values())
     summary: Dict[str, Any] = {"all_passed": all_ok, "suites": suites}

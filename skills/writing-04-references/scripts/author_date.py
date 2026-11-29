@@ -7,11 +7,12 @@ import unicodedata
 
 from io_utils import first_author_surname, normalize_title
 
-LAST = r"(?:[A-ZÀ-Þ][\w'’\-]+|[\u3400-\u9fff]{2,6})"
-AUTHOR = rf"{LAST}(?:[ \t]+et[ \t]+al\.?|[ \t]*等|[ \t]*(?:&|and|与|和)[ \t]*{LAST})?"
+CJK_NAME_CH = r"[\u3400-\u4e0d\u4e0f-\u548b\u548d-\u7b48\u7b4a-\u9fff]"
+LAST = rf"(?:[A-ZÀ-Þ][\w'’\-]+|{CJK_NAME_CH}{{2,6}})"
+AUTHOR = rf"{LAST}(?:[ \t]+et[ \t]+al\.?|[ \t]*等人?|(?:[ \t]*[,，、][ \t]*{LAST})*[ \t]*(?:[,，、&]|[与和]|\band\b|,?[ \t]*&)[ \t]*{LAST})?"
 YEAR = r"(?:18|19|20)\d{2}[a-z]?"
 LOC = r"(?:pp?\.|pages?|第)\s*\d+(?:\s*[-–—]\s*\d+)?(?:页)?"
-PREFIX = r"(?:(?:see|cf\.|e\.g\.|see also|参见|见)\s+)?"
+PREFIX = r"(?:(?:see|cf\.|e\.g\.|see also|参见|见)\s+|[^;()（）\n]{1,60}[,，]\s*(?:18|19|20)\d{2}[a-z]?\s*[,，]\s*(?:as cited in|转引自)\s+)?"
 AY = rf"{PREFIX}{AUTHOR}[ \t]*[,，]?[ \t]*{YEAR}(?:[ \t]*[,，][ \t]*{LOC})?"
 PAREN = rf"[(（](?P<names>{AY}(?:\s*[;；]\s*{AY})*)[)）]"
 NARRATIVE = rf"(?P<narr_names>{AUTHOR})[ \t]*[(（](?P<narr_year>{YEAR})(?:[,，]\s*(?P<narr_loc>{LOC}))?[)）]"
@@ -52,8 +53,9 @@ def parse_marker(marker, records, suffixes):
         parts = [(g["names"], g["year"], g["loc"]) for g in groups if g is not None]
     keys, locators = [], []
     for names, year, locator in parts:
-        et_al = bool(re.search(r"(?:\s+et al\.?|等)$", names, re.I))
-        people = re.split(r"\s+(?:and|&)\s+|[与和]", re.sub(r"\s+et al\.?$|等$", "", names))
+        et_al = bool(re.search(r"(?:\s+et al\.?|等人?)$", names, re.I))
+        stripped = re.sub(r"\s+et al\.?$|等人?$", "", names).strip()
+        people = re.split(r"\s*,\s*&\s*|\s+(?:and|&)\s+|\s*,\s*|[与和、]", stripped)
         expected = [_fold(n) for n in people if n.strip()]
         candidates = []
         for rec in records:

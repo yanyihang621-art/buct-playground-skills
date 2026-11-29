@@ -17,13 +17,21 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from build_reference_result import run_reference_pipeline
+from claim_coverage import detect_uncited_assertion
 from finalize import run_finalize
 from format_references import format_library
 from io_utils import write_json_atomic, write_text_lf
 from prepare import run_prepare
-from sync_manuscript_citations import sync_manuscript
+from sync_manuscript_citations import apply_block_patches, build_block_manifest, sync_manuscript
 from verify_citations import verify_citations
+
+
+def _run_pipeline(inp: Path, work: Path, out: Path, *, case_path: Path | None = None, review: dict | None = None, want_docx: bool = False) -> Dict[str, Any]:
+    cp = case_path or (inp / "case.json")
+    run_prepare(inp, cp, work, out)
+    if review is not None:
+        write_json_atomic(work / "review.json", review)
+    return run_finalize(input_dir=inp, case_path=cp, work_dir=work, out_dir=out, want_docx=want_docx)
 
 
 def _t1_multi_source_and_bilingual_dedup(d: Path) -> Dict[str, Any]:
@@ -93,7 +101,7 @@ Cu-ZnO-Al2O3 催化剂在 CO2 加氢反应中展现出极高的选择性与稳�
     write_text_lf(inp / "lib3.enw", enw)
     write_text_lf(inp / "draft.md", draft)
     write_json_atomic(inp / "case.json", case)
-    res = run_reference_pipeline(inp, d / "work", d / "out", case_path=inp / "case.json")
+    res = _run_pipeline(inp, d / "work", d / "out", case_path=inp / "case.json")
     prov = json.loads((d / "out" / "evidence" / "field_provenance.json").read_text(encoding="utf-8"))
     passed = (
         res["qa_report"]["passed"]
@@ -234,7 +242,7 @@ def _t5_docx_apa_export(d: Path) -> Dict[str, Any]:
     write_text_lf(inp / "refs.bib", bib)
     write_text_lf(inp / "draft.md", ms)
     write_json_atomic(inp / "case.json", {"case_id": "t5_apa_docx", "style": "apa7", "manuscript_file": "draft.md", "bib_files": ["refs.bib"]})
-    res = run_reference_pipeline(inp, d / "work", d / "out", case_path=inp / "case.json", want_docx=True)
+    res = _run_pipeline(inp, d / "work", d / "out", case_path=inp / "case.json", want_docx=True)
     docx_p = d / "out" / "synced_manuscript.docx"
     ok_docx = docx_p.is_file()
     if ok_docx:
@@ -268,7 +276,7 @@ def _t6_tex_project_and_compile(d: Path) -> Dict[str, Any]:
     write_text_lf(inp / "paper.tex", main_tex)
     write_text_lf(inp / "sections" / "intro.tex", intro_tex)
     write_json_atomic(inp / "case.json", {"case_id": "t6_tex", "style": "gbt7714", "manuscript_file": "paper.tex", "bib_files": ["refs.bib"]})
-    res = run_reference_pipeline(inp, d / "work", d / "out", case_path=inp / "case.json")
+    res = _run_pipeline(inp, d / "work", d / "out", case_path=inp / "case.json")
     sub = (d / "out" / "tex_project" / "sections" / "intro.tex")
     ok = sub.is_file() and r"\cite{smith2022_dft}" in sub.read_text(encoding="utf-8")
     if shutil.which("pdflatex") and shutil.which("bibtex"):
@@ -329,7 +337,7 @@ def _t8_worked_example(d: Path) -> Dict[str, Any]:
     case = json.loads((example / "example_case.json").read_text(encoding="utf-8"))
     write_json_atomic(case_path, case)
     review = json.loads((example / "example_review.json").read_text(encoding="utf-8"))
-    out = run_reference_pipeline(case_path.parent, d / "work", d / "output", review=review)
+    out = _run_pipeline(case_path.parent, d / "work", d / "output", review=review)
     final = out["result"]
     valid = (
         final["status"] in ("completed", "success")
@@ -353,8 +361,96 @@ def _compare_baseline(r1: Dict[str, Any], input_file: Path) -> Dict[str, Any]:
     }
 
 
+def _t9_ars_adversarial_cases() -> Dict[str, Any]:
+    # 1. D4-c uncited assertion detector + 4-layer guard
+    ok_def = detect_uncited_assertion("Accuracy is defined as 90% over 100 samples.") == (False, [], "definitional")
+    ok_win = detect_uncited_assertion("Sensitivity reached 88%", adjacent_text="as prior work showed (Smith, 2024).") == (False, [], "covered_by_citation_window")
+    ok_sec = detect_uncited_assertion("Section 3.1 and Table 2 in 2024 describe v3.7.3.")[0] is False
+    hit_split, toks_split, _ = detect_uncited_assertion("v3. 7 participants withdrew during testing.")
+    ok_split = hit_split and ("7" in toks_split)
+
+    # 2 & 3 & 4. CJK/EN APA7 + same-year first-author disambiguation + secondary citation + dx.doi.org cleanup
+    records = [
+        {
+            "ref_id": "ref_0001", "cite_key": "xu2024", "aliases": ["xu2024"], "entry_type": "article",
+            "title": "高校质量保障体系研究", "authors": ["许雅雯", "周怡君"], "year": 2024,
+            "venue": "教育研究", "url": "https://dx.doi.org/10.1000/zh.1.", "doi": "10.1000/zh.1", "language": "zh",
+        },
+        {
+            "ref_id": "ref_0002", "cite_key": "smith2024a", "aliases": ["smith2024a"], "entry_type": "article",
+            "title": "First Disambiguated Catalysis Work", "authors": ["John Smith", "Alice Jones", "Bob Brown"],
+            "year": 2024, "venue": "Catalysis Today", "abstract": "This pilot small sample study may reduce overpotential.", "language": "en",
+        },
+        {
+            "ref_id": "ref_0003", "cite_key": "smith2024b", "aliases": ["smith2024b"], "entry_type": "article",
+            "title": "Second Disambiguated Catalysis Work", "authors": ["John Smith", "Carl White", "Bob Brown"],
+            "year": 2024, "venue": "Applied Catalysis A", "language": "en",
+        },
+    ]
+    ms = "许雅雯与周怡君（2024）提出了框架（许雅雯、周怡君，2024）。Prior work (Wang, 1998, as cited in Smith, Jones, & Brown, 2024) agrees with [@smith2024b].\n"
+    syn = sync_manuscript(ms, {"records": records}, style="apa7")
+    synced_txt = syn["synced_manuscript"]
+    ok_cjk = ("许雅雯与周怡君（2024）" in synced_txt) and ("（许雅雯、周怡君，2024）" in synced_txt)
+    ok_disambig = ("Smith, Jones, et al., 2024" in synced_txt) and ("Smith, White, et al., 2024" in synced_txt)
+    ok_sec_cite = ("Wang, 1998, as cited in " in synced_txt) and (not syn["citation_map"]["unresolved_keys"])
+    ok_apa_bib = "https://doi.org/10.1000/zh.1" in syn["formatted_bibliography"] and not syn["formatted_bibliography"].rstrip().endswith(".")
+
+    # 5 & 6 & 7. Retraction / EoC, overclaiming drift, and 6-state provenance separation
+    retract_lib = {"records": [{**records[1], "title": "Retracted: Bad Catalysis"}, {**records[2], "note": "Expression of Concern issued."}]}
+    cmap_single = sync_manuscript("Catalyst removes all defects [@smith2024a]. Other note [@smith2024b].\n", retract_lib, style="apa7")
+    qa_ret = verify_citations(cmap_single["synced_manuscript"], cmap_single["citation_map"], retract_lib, {"merged_duplicate_count": 0}, {"records": []})
+    ok_retract = any(x.get("reason") == "retracted_source_cited" for x in qa_ret["must_fix"]) and any(
+        w.get("code") == "expression_of_concern_advisory" for w in qa_ret["warnings"]
+    )
+    clean_lib = {"records": [records[1], records[2]]}
+    cmap_ov = sync_manuscript("Catalyst conclusively proves zero error [@smith2024a]. Absent paper [@smith2024b].\n", clean_lib, style="apa7")
+    qa_ov = verify_citations(
+        cmap_ov["synced_manuscript"], cmap_ov["citation_map"], clean_lib, {"merged_duplicate_count": 0}, {"records": []},
+        semantic_reviews=[
+            {
+                "cite_key": "smith2024a", "claim_quote": "Catalyst conclusively proves zero error", "verdict": "supported",
+                "source_field": "abstract", "source_quote": "pilot small sample study may reduce overpotential", "reason": "Matched abstract.",
+            },
+            {
+                "cite_key": "smith2024b", "claim_quote": "Absent paper", "verdict": "insufficient",
+                "evidence_state": "source_missing", "reason": "Full text not supplied in input.",
+            },
+        ],
+    )
+    states = {r["cite_key"]: r["evidence_state"] for r in qa_ov["claim_evidence"]}
+    ok_states = (
+        qa_ov["passed"]
+        and states.get("smith2024a") == "verified_exact_match"
+        and states.get("smith2024b") == "source_missing"
+        and any(w.get("code") == "overclaiming_qualifier_drift" for w in qa_ov["warnings"])
+    )
+
+    # 8. Block-anchored minimal-diff patch fail-closed + byte preservation
+    doc_orig = "# Title\n\nUntouched exact 42.5 mg/L paragraph.\n\nOld cited paragraph."
+    bm = build_block_manifest(doc_orig)
+    stale_issues, stale_log = [], []
+    apply_block_patches(doc_orig, [{"block_id": "B0003", "old_sha256": "deadbeef", "new_text": "Changed."}], bm, stale_log, stale_issues)
+    ok_stale = any(i.get("reason") == "stale_block_hash" for i in stale_issues) and not stale_log
+    good_issues, good_log = [], []
+    patched, integ = apply_block_patches(doc_orig, [{"block_id": "B0003", "old_sha256": bm["blocks"][2]["sha256"], "new_text": "New cited paragraph [@smith2024a]."}], bm, good_log, good_issues)
+    ok_patch = (
+        not good_issues
+        and "Untouched exact 42.5 mg/L paragraph." in patched
+        and integ["touched_blocks"] == 1
+        and integ["untouched_blocks_byte_preserved"] == 2
+    )
+    passed = all([ok_def, ok_win, ok_sec, ok_split, ok_cjk, ok_disambig, ok_sec_cite, ok_apa_bib, ok_retract, ok_states, ok_stale, ok_patch])
+    return {
+        "passed": passed,
+        "d4c_guard": ok_def and ok_win and ok_sec and ok_split,
+        "cjk_disambig_sec": ok_cjk and ok_disambig and ok_sec_cite and ok_apa_bib,
+        "provenance_retract_overclaim": ok_retract and ok_states,
+        "block_patch_minimal_diff": ok_stale and ok_patch,
+    }
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run writing-04-references 8-suite test suite.")
+    parser = argparse.ArgumentParser(description="Run writing-04-references 9-suite test suite.")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--compare-baseline", action="store_true")
     args = parser.parse_args()
@@ -368,8 +464,9 @@ def main() -> int:
     t6 = _t6_tex_project_and_compile(root / "t6")
     t7 = _t7_negative_qa_tests(t1["res"])
     t8 = _t8_worked_example(root / "t8")
+    t9 = _t9_ars_adversarial_cases()
 
-    all_ok = all([t1["passed"], t2["passed"], t3["passed"], t4["passed"], t5["passed"], t6["passed"], *t7.values(), t8["passed"]])
+    all_ok = all([t1["passed"], t2["passed"], t3["passed"], t4["passed"], t5["passed"], t6["passed"], *t7.values(), t8["passed"], t9["passed"]])
     summary: Dict[str, Any] = {
         "all_passed": all_ok,
         "suites": {
@@ -381,6 +478,7 @@ def main() -> int:
             "t6_tex_project_compile": t6,
             "t7_negative_qa_tests": t7,
             "t8_worked_example": t8,
+            "t9_ars_adversarial_cases": t9,
         },
     }
     if args.compare_baseline:

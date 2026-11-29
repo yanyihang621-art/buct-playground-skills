@@ -315,9 +315,13 @@ def apa_segments(rec: Dict[str, Any], year_label: str = "") -> list[tuple[str, s
         location = f"Article {rec['article_number']}" if rec.get("article_number") else pages
         pieces.append(("plain", (", " + location if location else "") + "."))
     doi = normalize_doi(rec.get("doi"))
-    url = "https://doi.org/" + doi if doi else rec.get("url")
+    raw_url = str(rec.get("url") or "").strip()
+    if raw_url and "dx.doi.org/" in raw_url.lower() and doi:
+        url = "https://doi.org/" + doi
+    else:
+        url = "https://doi.org/" + doi if doi else raw_url.rstrip(".")
     if url:
-        pieces.extend([("plain", " "), ("link", str(url))])
+        pieces.extend([("plain", " "), ("link", str(url).rstrip("."))])
     return pieces
 
 

@@ -23,7 +23,7 @@ from ingest_materials import detect_target_style, ingest_materials
 from io_utils import write_json_atomic, write_text_lf
 from output_contract import build_skeleton, format_contract_tree, is_closed_contract, pick_status_value
 from parse_bib_sources import make_raw_library
-from sync_manuscript_citations import sync_manuscript
+from sync_manuscript_citations import build_block_manifest, sync_manuscript
 from tex_project import prepare_tex_project, readable_tex
 from word_citations import embedded_word_records, prepare_word
 
@@ -270,6 +270,8 @@ def run_prepare(
     write_json_atomic(work_dir / "evidence_passages.json", materials["evidence_passages"])
     write_json_atomic(work_dir / "claim_coverage.json", coverage)
     write_text_lf(work_dir / "original_manuscript.txt", ms)
+    bmanifest = build_block_manifest(ms)
+    write_json_atomic(work_dir / "block_manifest.json", {k: v for k, v in bmanifest.items() if k != "_chunks"})
 
     draft_path = work_dir / "manuscript_draft.md"
     draft_sha = hashlib.sha256(ms.encode("utf-8")).hexdigest()

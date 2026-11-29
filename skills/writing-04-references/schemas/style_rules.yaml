@@ -30,6 +30,14 @@ styles:
     mode: "author_year"
     max_authors_in_text: 2
     max_authors_bib: 20
+    cjk_rules:
+      parenthetical_sep: "、"
+      narrative_sep: "与"
+      etal: "等"
+      fullwidth_parens: true
+      disambiguate_same_year: true
+      secondary_marker: "转引自"
+      ordering: "zh_stroke_or_venue_rule_never_romanize_silently"
   ieee:
     name: "IEEE Reference Style"
     mode: "numeric"

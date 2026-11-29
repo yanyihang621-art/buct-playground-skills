@@ -481,6 +481,58 @@ def finish(sources, issues, apply):
                 static_issues=issues, patch_diff="\n".join(patches))
 
 
+def advisory_lint_checks(main, sources, issues):
+    """Non-blocking layout/citation advisories absorbed from LaTeX template & package best practices."""
+    whole = "\n".join(s.code for s in sources.values())
+    doc_m = re.search(r"\\documentclass\s*(?:\[([^\]]*)\])?\s*\{([^{}]+)\}", main.code)
+    if doc_m and doc_m.group(2).strip() == "apa7":
+        opts = [o.strip() for o in (doc_m.group(1) or "").split(",")]
+        if "man" in opts and not re.search(r"\\justifying|ragged2e", whole):
+            issues.append(main.issue(
+                doc_m.start(), "apa7_man_raggedright",
+                "apa7 [man] defaults to ragged-right unless ragged2e \\justifying overrides it.",
+                severity="advisory",
+            ))
+    xurl_m = re.search(r"\\usepackage\s*(?:\[[^\]]*\])?\s*\{[^{}]*\bxurl\b[^{}]*\}", main.code)
+    hyp_m = re.search(r"\\usepackage\s*(?:\[[^\]]*\])?\s*\{[^{}]*\bhyperref\b[^{}]*\}", main.code)
+    if xurl_m and hyp_m and xurl_m.start() < hyp_m.start():
+        issues.append(main.issue(
+            xurl_m.start(), "xurl_before_hyperref",
+            "Load xurl after hyperref for proper URL line breaking.",
+            severity="advisory",
+        ))
+    biblatex_m = re.search(r"\\usepackage\s*(?:\[([^\]]*)\])?\s*\{[^{}]*\bbiblatex\b[^{}]*\}", whole)
+    natbib_m = re.search(r"\\usepackage\s*(?:\[[^\]]*\])?\s*\{[^{}]*\bnatbib\b[^{}]*\}", whole)
+    uses_natbib_cmds = bool(re.search(r"\\(?:cite[tp]|citealp|citeauthor|citeyear)\*?\s*(?:\[|\{)", whole))
+    uses_biblatex_cmds = bool(re.search(r"\\(?:parencite|textcite|autocite)\*?\s*(?:\[|\{)", whole))
+    if biblatex_m and "natbib=true" not in (biblatex_m.group(1) or "") and uses_natbib_cmds:
+        issues.append(main.issue(
+            biblatex_m.start(), "natbib_biblatex_mismatch",
+            "biblatex loaded without natbib=true while \\citet/\\citep commands appear.",
+            severity="advisory",
+        ))
+    elif natbib_m and not biblatex_m and uses_biblatex_cmds:
+        issues.append(main.issue(
+            natbib_m.start(), "natbib_biblatex_mismatch",
+            "natbib loaded while biblatex \\parencite/\\textcite commands appear.",
+            severity="advisory",
+        ))
+    for source in sources.values():
+        for lt in re.finditer(r"\\begin\s*\{longtable\}\s*(?:\[[^\]]*\]\s*)?", source.code):
+            spec = braced(source.code, lt.end())
+            if not spec:
+                continue
+            spec_str = spec[0]
+            if r"\tabcolsep" not in spec_str:
+                fracs = [float(x) for x in re.findall(r"p\{\s*(0?\.\d+)\s*\\(?:linewidth|textwidth)\s*\}", spec_str)]
+                if len(fracs) >= 2 and sum(fracs) >= 0.96:
+                    issues.append(source.issue(
+                        lt.start(), "longtable_tabcolsep_overflow",
+                        f"longtable p{{...\\linewidth}} widths sum to {sum(fracs):.2f} without subtracting (N-1)*2\\tabcolsep.",
+                        severity="advisory",
+                    ))
+
+
 def audit(root, main, apply, follow):
     issues = []
     sources = sources_from(root, main, follow, issues)
@@ -489,6 +541,7 @@ def audit(root, main, apply, follow):
         review_percent(source, issues)
     if main in sources:
         package_edits(sources[main], sources, issues)
+        advisory_lint_checks(sources[main], sources, issues)
     if follow:
         reference_checks(root, main, sources, issues)
         graphics_checks(root, main, sources, issues)

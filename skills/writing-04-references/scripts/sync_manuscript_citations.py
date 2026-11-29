@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -129,22 +130,129 @@ def apply_edits(text: str, edits: list[dict], log: list[dict], issues: list[dict
     return text
 
 
-def author_label(rec: dict, labels: dict[str, str], *, style: str = "apa7") -> str:
+def compute_author_disambiguation(records: list[dict], labels: dict[str, str]) -> dict[str, int]:
+    """Return expanded leading-author counts when 3+ author works collide in the same year."""
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for rec in records:
+        authors = [apa_author_family(a) for a in rec.get("authors", []) if a.strip()]
+        if len(authors) >= 3:
+            groups[(authors[0].casefold(), labels.get(rec["cite_key"], ""))].append(rec)
+    expanded: dict[str, int] = {}
+    for recs in groups.values():
+        if len(recs) < 2:
+            continue
+        lists = [[apa_author_family(a).casefold() for a in r.get("authors", []) if a.strip()] for r in recs]
+        for idx, rec in enumerate(recs):
+            own = lists[idx]
+            need = 2
+            for j, other in enumerate(lists):
+                if j == idx:
+                    continue
+                k = 1
+                while k <= min(len(own), len(other)) and own[:k] == other[:k]:
+                    k += 1
+                if k >= len(own):
+                    need = len(own)
+                else:
+                    need = max(need, k)
+            expanded[rec["cite_key"]] = min(need, len(own))
+    return expanded
+
+
+def _format_author_span(names: list[str], *, has_cjk: bool, style: str, narrative: bool, disambig_count: int | None) -> str:
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        sep = ("与" if narrative else "、") if has_cjk else (" & " if (style in ("apa7", "harvard") and not narrative) else " and ")
+        return f"{names[0]}{sep}{names[1]}"
+    if disambig_count and disambig_count >= len(names):
+        sep = "、" if has_cjk else (", & " if (style in ("apa7", "harvard") and not narrative) else ", and ")
+        return f"{'、'.join(names[:-1])}{sep}{names[-1]}" if has_cjk else f"{', '.join(names[:-1])}{sep}{names[-1]}"
+    if disambig_count and 1 < disambig_count < len(names):
+        shown = names[:disambig_count]
+        return ("、".join(shown) + ("等" if has_cjk else ", et al.")) if has_cjk else (", ".join(shown) + ", et al.")
+    return f"{names[0]}等" if has_cjk else f"{names[0]} et al."
+
+
+def author_label(rec: dict, labels: dict[str, str], *, style: str = "apa7", narrative: bool = False, disambig_count: int | None = None) -> str:
     names = [apa_author_family(a) for a in rec.get("authors", []) if a.strip()]
+    has_cjk = any(CJK_RE.search(n) for n in names)
     if not names:
         title = " ".join((rec.get("title") or "Untitled").split()[:6])
         name = f"“{title}”"
     else:
-        name = names[0]
-    has_cjk = any(CJK_RE.search(n) for n in names)
-    if len(names) == 2:
-        sep = "和" if (has_cjk and style == "gbt7714_ay") else " & " if style in ("apa7", "harvard") else " and "
-        name = sep.join(names)
-    elif len(names) > 2:
-        name += "等" if (has_cjk and style == "gbt7714_ay") else " et al."
+        name = _format_author_span(names, has_cjk=has_cjk, style=style, narrative=narrative, disambig_count=disambig_count)
+    yr = labels[rec["cite_key"]]
     if style == "chicago":
-        return name + " " + labels[rec["cite_key"]]
-    return name + ", " + labels[rec["cite_key"]]
+        return f"{name} {yr}"
+    return f"{name}，{yr}" if has_cjk else f"{name}, {yr}"
+
+
+def build_block_manifest(text: str) -> dict:
+    """Create stable B0001..BNNNN SHA-256 block manifest for minimal-diff patching."""
+    blocks = []
+    pos = 0
+    for idx, chunk in enumerate(re.split(r"(\n\s*\n)", text), 0):
+        start_line = text.count("\n", 0, pos) + 1
+        end_line = start_line + chunk.count("\n")
+        if idx % 2 == 0 and chunk.strip():
+            bid = f"B{len(blocks) + 1:04d}"
+            blocks.append({
+                "block_id": bid,
+                "start_line": start_line,
+                "end_line": end_line,
+                "sha256": hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16],
+                "text": chunk,
+                "excerpt": chunk.strip().splitlines()[0][:100],
+            })
+        pos += len(chunk)
+    return {
+        "schema_version": "writing-04-block-manifest/v1",
+        "base_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+        "block_count": len(blocks),
+        "blocks": [{k: v for k, v in b.items() if k != "text"} for b in blocks],
+        "_chunks": [b["text"] for b in blocks],
+    }
+
+
+def apply_block_patches(text: str, patches: list[dict], manifest: dict | None, log: list, issues: list) -> tuple[str, dict]:
+    """Fail-closed block-anchored minimal-diff patch application preserving all untouched blocks byte-for-byte."""
+    cur_manifest = build_block_manifest(text)
+    chunks = list(cur_manifest["_chunks"])
+    by_id = {b["block_id"]: (i, b["sha256"]) for i, b in enumerate(cur_manifest["blocks"])}
+    expected_hashes = {b["block_id"]: b["sha256"] for b in (manifest or {}).get("blocks", [])}
+    touched: set[int] = set()
+    for patch in patches or []:
+        if not isinstance(patch, dict):
+            issues.append({"reason": "invalid_block_patch"})
+            continue
+        bid = patch.get("block_id")
+        new_text = patch.get("new_text")
+        old_hash = patch.get("old_sha256")
+        if not isinstance(bid, str) or not isinstance(new_text, str) or bid not in by_id:
+            issues.append({"reason": "unknown_block_id", "block_id": bid})
+            continue
+        idx, live_hash = by_id[bid]
+        if old_hash and old_hash != live_hash:
+            issues.append({"reason": "stale_block_hash", "block_id": bid, "expected": old_hash, "actual": live_hash})
+            continue
+        if expected_hashes and bid in expected_hashes and expected_hashes[bid] != live_hash:
+            issues.append({"reason": "manifest_block_drift", "block_id": bid})
+            continue
+        chunks[idx] = new_text.strip("\n")
+        touched.add(idx)
+        log.append({"action": "block_patched", "block_id": bid, "old_sha256": live_hash, "reason": patch.get("reason", "reviewed_patch")})
+    rebuilt = "\n\n".join(chunks) + ("\n" if text.endswith("\n") else "")
+    total = max(1, len(chunks))
+    integrity = {
+        "total_blocks": len(chunks),
+        "touched_blocks": len(touched),
+        "untouched_blocks_byte_preserved": len(chunks) - len(touched),
+        "touched_ratio": round(len(touched) / total, 4),
+    }
+    return rebuilt, integrity
 
 
 def context_at(body: str, start: int, end: int) -> str:
@@ -255,16 +363,24 @@ def sync_manuscript(
     cited = [by_key[k] for k in order]
     ay_style = is_author_year_style(style)
     labels = apa_year_labels(cited) if ay_style else {}
+    disambig = compute_author_disambiguation(cited, labels) if ay_style else {}
     parts, last = [], 0
     for m, keys, line, context, locators in replacements:
         nums = [order[k] for k in keys]
+        sec_m = re.search(r"([^\s;()（）]{1,40},\s*(?:18|19|20)\d{2}[a-z]?\s*[,，]\s*(?:as cited in|转引自)\s+)", m[0])
+        sec_pre = sec_m.group(1) if sec_m else ""
         if m["narrative"]:
             locator = ", " + locators[0] if locators and locators[0] else ""
+            rec0 = by_key[keys[0]]
+            names0 = [apa_author_family(a) for a in rec0.get("authors", []) if a.strip()]
+            has_cjk0 = any(CJK_RE.search(n) for n in names0)
+            narr_disp = _format_author_span(names0, has_cjk=has_cjk0, style=style, narrative=True, disambig_count=disambig.get(keys[0])) if (ay_style and names0) else m["narr_names"]
             if is_latex:
                 opt = "[" + locators[0] + "]" if locator else ""
-                new = m["narr_names"] + " ~\\cite" + opt + "{" + keys[0] + "}"
+                new = narr_disp + " ~\\cite" + opt + "{" + keys[0] + "}"
             elif ay_style:
-                new = m["narr_names"] + " (" + labels[keys[0]] + locator + ")"
+                yr_part = f"{labels[keys[0]]}{locator}"
+                new = f"{narr_disp}（{yr_part}）" if has_cjk0 else f"{narr_disp} ({yr_part})"
             else:
                 tag = "[" + str(nums[0]) + locator + "]"
                 new = m["narr_names"] + " " + (f"<sup>{tag}</sup>" if style in ("nature", "acs") else tag)
@@ -274,10 +390,13 @@ def sync_manuscript(
             new = m[0][:m.start("ids") - m.start()] + ",".join(keys) + "}" if m["tex"] else "\\cite{" + ",".join(keys) + "}"
         elif ay_style:
             lookup = dict(zip(keys, locators))
-            new = "(" + "; ".join(
-                author_label(by_key[k], labels, style=style) + (", " + lookup[k] if lookup.get(k) else "")
-                for k in sorted(keys, key=lambda k: author_label(by_key[k], labels, style=style))
-            ) + ")"
+            all_cjk = all(any(CJK_RE.search(a) for a in by_key[k].get("authors", [])) for k in keys)
+            rendered_items = [
+                author_label(by_key[k], labels, style=style, disambig_count=disambig.get(k)) + (("，" if all_cjk else ", ") + lookup[k] if lookup.get(k) else "")
+                for k in sorted(keys, key=lambda k: author_label(by_key[k], labels, style=style, disambig_count=disambig.get(k)))
+            ]
+            inner = sec_pre + ("；" if all_cjk else "; ").join(rendered_items)
+            new = f"（{inner}）" if all_cjk else f"({inner})"
         elif style == "footnote":
             new = "".join(f"[^{n}]" for n in nums)
         else:

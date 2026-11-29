@@ -6,9 +6,8 @@ import difflib
 import shutil
 from pathlib import Path
 
-from contract_delivery import (artifact_path_errors, constraints, is_schema, pointer,
-                               project_contract_result, publish_exports, schema_errors)
-from output_contract import pick_status_value
+from contract_delivery import (artifact_path_errors, constraints, is_schema, pick_status_value,
+                               pointer, project_contract_result, publish_exports, schema_errors)
 from tex_utils import sha256_file, write_text_lf
 
 
@@ -70,6 +69,21 @@ def source_diff(before, after, evidence):
         changes.append(entry)
     write_text_lf(evidence / "patch.diff", "\n".join(patch) + ("\n" if patch else ""))
     return changes, source_index
+
+
+def summarize_diff_integrity(before: Path, after: Path, changes: list) -> dict:
+    """Measure untouched-file preservation across the source tree (minimal-diff integrity)."""
+    before_set = {f.relative_to(before).as_posix() for f in before.rglob("*") if f.is_file()}
+    after_set = {f.relative_to(after).as_posix() for f in after.rglob("*") if f.is_file()}
+    total = len(before_set | after_set)
+    changed = len(changes)
+    preserved = max(0, total - changed)
+    return {
+        "total_source_files": total,
+        "changed_files": changed,
+        "untouched_files_preserved": preserved,
+        "touched_ratio": round(changed / max(1, total), 4),
+    }
 
 
 def contract_fields(contract):

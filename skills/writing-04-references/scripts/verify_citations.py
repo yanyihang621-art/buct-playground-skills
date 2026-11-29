@@ -32,6 +32,31 @@ STOP_WORDS = {
     "paper", "method", "based", "analysis", "between", "their", "these", "also", "such",
 }
 UNRESOLVED_TAG_RE = re.compile(r"\[CITE:|\[@|\b(?:TODO|TBD|FIXME)\b|\?\?|\[\?\]", re.IGNORECASE)
+RETRACTION_RE = re.compile(r"\b(?:retracted(?:\s+article|\s+paper)?|retraction\s+notice)\b|撤稿|已撤回", re.I)
+EOC_RE = re.compile(r"\bexpression\s+of\s+concern\b|关注声明", re.I)
+SOURCE_HEDGE_RE = re.compile(r"\b(?:pilot|preliminary|small\s+sample|may|might|could|suggests?|in\s+vitro|in\s+mice|observational|correlat\w*)\b|初步|小样本|可能|体外|动物实验|相关性", re.I)
+CLAIM_ABSOLUTE_RE = re.compile(r"\b(?:proves?|proved|conclusively|always|universally|eliminates?|all\s+cases|guarantees?)\b|证实了所有|必然|完全消除|彻底治愈|适用于所有", re.I)
+
+
+def _has_held_source(rec: dict, evidence_root: Path | None, passages: list[dict] | None = None) -> bool:
+    """True when abstract or supplied full-text evidence exists for this canonical record."""
+    if str(rec.get("abstract") or "").strip():
+        return True
+    if evidence_root:
+        for orig in rec.get("source_provenance", []):
+            sf = orig.get("source_file")
+            if isinstance(sf, str) and (Path(evidence_root) / sf).is_file():
+                # Only external evidence files count as source text (not just refs.bib).
+                if Path(sf).suffix.lower() in (".pdf", ".docx", ".md", ".txt", ".tex"):
+                    return True
+    if passages:
+        title = _fold(rec.get("title"))
+        doi = _fold(rec.get("doi"))
+        for p in passages[:40]:
+            blob = _fold(p.get("text"))
+            if (doi and doi in blob) or (len(title) >= 10 and title in blob):
+                return True
+    return False
 
 
 def _content_tokens(text: str) -> Set[str]:
@@ -179,7 +204,7 @@ def _auto_ground_quote(claim: str, rec: dict) -> tuple[str, str] | None:
     return None
 
 
-def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root):
+def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root, passages=None):
     evidence, pending, issues, limits = [], [], [], []
     reviews = []
     for review in semantic_reviews or []:
@@ -197,6 +222,7 @@ def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root):
             if key not in by_key:
                 continue
             rec = by_key[key]
+            has_source = _has_held_source(rec, evidence_root, passages)
             source_text = " ".join([rec.get("title") or "", " ".join(rec.get("keywords") or []), rec.get("abstract") or ""])
             overlap = sorted(_content_tokens(claim) & _content_tokens(source_text))
             row = {
@@ -209,6 +235,7 @@ def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root):
                 "source_locator": rec.get("source_provenance", []),
                 "topic_terms_in_common": overlap[:12],
                 "verdict": "unreviewed",
+                "evidence_state": "anchorless" if has_source else "source_missing",
             }
             # Match by exact (line, occurrence_index, cite_key) first, then fall back to (cite_key, claim_quote substring)
             matching = [
@@ -234,6 +261,7 @@ def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root):
                 if auto:
                     row.update(
                         verdict="auto_grounded",
+                        evidence_state="verified_exact_match",
                         source_field=auto[0],
                         source_quote=auto[1],
                         quote_located=True,
@@ -243,6 +271,7 @@ def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root):
                     "line": occ.get("line"),
                     "occurrence_index": occurrence_index,
                     "cite_key": key,
+                    "evidence_state": row["evidence_state"],
                     "reason": "needs_semantic_review" if overlap else "no_lexical_overlap_review",
                 })
             elif len(matching) > 1:
@@ -256,40 +285,78 @@ def _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root):
                 i, r = matching[0]
                 used.add(i)
                 verdict = r.get("verdict")
-                has_anchor = _anchored_source(r, rec, evidence_root)
-                valid = bool(str(r.get("reason") or "").strip()) and (
-                    (verdict == "insufficient" and (not r.get("source_quote") or has_anchor))
-                    or (verdict in ("supported", "partial", "mismatch") and has_anchor)
-                )
-                if not valid:
-                    issues.append({
-                        "check": "claim_reference_alignment",
-                        "line": occ.get("line"),
-                        "cite_key": key,
-                        "reason": "unsupported_review_or_unlocated_quote",
-                    })
-                else:
+                explicit_state = r.get("evidence_state")
+                if verdict == "not_checked" or (explicit_state == "not_checked" and verdict != "mismatch"):
                     row.update({
                         k: r[k] for k in ("claim_quote", "verdict", "source_field", "source_file", "page", "source_quote", "reason")
                         if k in r
                     })
-                    row["quote_located"] = has_anchor
-                    if verdict == "mismatch":
+                    row["evidence_state"] = "not_checked"
+                    row["quote_located"] = False
+                    limits.append({"code": "not_checked", "line": occ.get("line"), "cite_key": key, "reason": r.get("reason", "metadata_only_check")})
+                elif verdict == "insufficient" and not r.get("source_quote"):
+                    ev_state = explicit_state if explicit_state in ("source_missing", "not_checked", "anchorless") else ("anchorless" if has_source else "source_missing")
+                    row.update({
+                        k: r[k] for k in ("claim_quote", "verdict", "source_field", "source_file", "page", "reason")
+                        if k in r
+                    })
+                    row["evidence_state"] = ev_state
+                    row["quote_located"] = False
+                    if not str(r.get("reason") or "").strip():
+                        issues.append({"check": "claim_reference_alignment", "line": occ.get("line"), "cite_key": key, "reason": "missing_insufficient_reason"})
+                    else:
+                        limits.append({"code": ev_state, "line": occ.get("line"), "cite_key": key, "reason": r["reason"]})
+                else:
+                    has_anchor = _anchored_source(r, rec, evidence_root)
+                    valid = bool(str(r.get("reason") or "").strip()) and (
+                        (verdict == "insufficient" and (not r.get("source_quote") or has_anchor))
+                        or (verdict in ("supported", "partial", "mismatch") and has_anchor)
+                    )
+                    if not valid:
+                        bad_state = "unconfirmed_anchor" if r.get("source_quote") else ("anchorless" if has_source else "source_missing")
+                        row["evidence_state"] = bad_state
                         issues.append({
                             "check": "claim_reference_alignment",
-                            "reason": "reviewed_mismatch",
                             "line": occ.get("line"),
                             "cite_key": key,
-                            "detail": r["reason"],
+                            "evidence_state": bad_state,
+                            "reason": "unsupported_review_or_unlocated_quote",
                         })
-                    elif verdict != "supported":
-                        limits.append({
-                            "code": "limited_claim_support",
-                            "line": occ.get("line"),
-                            "cite_key": key,
-                            "verdict": verdict,
-                            "reason": r["reason"],
+                    else:
+                        row.update({
+                            k: r[k] for k in ("claim_quote", "verdict", "source_field", "source_file", "page", "source_quote", "reason")
+                            if k in r
                         })
+                        row["quote_located"] = has_anchor
+                        if explicit_state in ("verified_exact_match", "agent_extracted"):
+                            row["evidence_state"] = explicit_state
+                        elif r.get("source_field") == "evidence_file" and len(str(r.get("source_quote") or "").split()) > 15:
+                            row["evidence_state"] = "agent_extracted"
+                        else:
+                            row["evidence_state"] = "verified_exact_match"
+                        if verdict == "supported" and SOURCE_HEDGE_RE.search(str(r.get("source_quote") or "")) and CLAIM_ABSOLUTE_RE.search(str(r.get("claim_quote") or ctx)):
+                            limits.append({
+                                "code": "overclaiming_qualifier_drift",
+                                "line": occ.get("line"),
+                                "cite_key": key,
+                                "reason": "Source passage carries scope/hedging qualifiers that the manuscript claim omits.",
+                            })
+                        if verdict == "mismatch":
+                            issues.append({
+                                "check": "claim_reference_alignment",
+                                "reason": "reviewed_mismatch",
+                                "line": occ.get("line"),
+                                "cite_key": key,
+                                "detail": r["reason"],
+                            })
+                        elif verdict != "supported":
+                            limits.append({
+                                "code": "limited_claim_support",
+                                "line": occ.get("line"),
+                                "cite_key": key,
+                                "verdict": verdict,
+                                "reason": r["reason"],
+                            })
             evidence.append(row)
     for i, review in enumerate(reviews):
         if i not in used:
@@ -313,6 +380,7 @@ def verify_citations(
     semantic_reviews: List[Dict[str, Any]] | None = None,
     evidence_root: Path | None = None,
     formatted_bibliography: str | None = None,
+    evidence_passages: List[Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     """Run 7 deterministic checks across numbering, sync, dedup, DOIs, alignment, honesty, and contract."""
     records = canonical_library.get("records", [])
@@ -446,10 +514,23 @@ def verify_citations(
                 if evidence_item["status"] != "metadata_consistent":
                     warnings.append({"cite_key": ck, "code": evidence_item["status"], "doi": doi})
             else:
-                evidence_item["status"] = "syntax_only"
+                evidence_item["status"] = "not_checked_offline"
+        meta_blob = " ".join(str(rec.get(k) or "") for k in ("title", "venue", "abstract", "note"))
+        if RETRACTION_RE.search(meta_blob):
+            retract_noted = "[Retracted]" in synced_manuscript or any(
+                r.get("cite_key") == ck and re.search(r"retract|撤稿", str(r.get("reason") or ""), re.I)
+                for r in (semantic_reviews or []) if isinstance(r, dict)
+            )
+            if not retract_noted:
+                meta_ok = False
+                must_fix.append({"check": "metadata_and_doi_validity", "cite_key": ck, "reason": "retracted_source_cited"})
+            else:
+                warnings.append({"cite_key": ck, "code": "retracted_source_annotated"})
+        elif EOC_RE.search(meta_blob):
+            warnings.append({"cite_key": ck, "code": "expression_of_concern_advisory"})
 
     # 5. Claim-reference alignment
-    evidence, pending, issues, limits = _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root)
+    evidence, pending, issues, limits = _inspect_claims(occurrences, by_key, semantic_reviews, evidence_root, passages=evidence_passages)
     must_fix.extend(issues)
     warnings.extend(limits)
     review_queue.extend(pending)

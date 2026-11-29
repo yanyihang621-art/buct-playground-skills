@@ -178,6 +178,11 @@ def verify(input_dir, stage, project, report, pdf=None):
     checked = []
     for index, row in enumerate(rows, 1):
         check = {"index": index, "verified": False}
+        row_status = row.get("source_status")
+        if row_status in ("source_missing", "not_checked") and str(row.get("explanation") or "").strip() and not row.get("source_quote"):
+            check.update(status="needs_manual_review", evidence_state=row_status, explanation=row.get("explanation"))
+            checked.append(check)
+            continue
         missing = []
         failures = []
         try:
@@ -213,11 +218,12 @@ def verify(input_dir, stage, project, report, pdf=None):
         except (AttributeError, TypeError, KeyError, IndexError, ValueError, OSError) as exc:
             failures.append(str(exc))
         if failures:
-            check.update(status="failed", errors=failures)
+            check.update(status="failed", evidence_state="unconfirmed_anchor", errors=failures)
         elif missing:
-            check.update(status="needs_manual_review", missing_anchors=missing)
+            check.update(status="needs_manual_review", evidence_state="anchorless", missing_anchors=missing)
         else:
-            check.update(status="verified", verified=True)
+            ev_state = "agent_extracted" if str(row.get("source") or "").lower().endswith(".pdf") else "verified_exact_match"
+            check.update(status="verified", evidence_state=ev_state, verified=True)
         checked.append(check)
     return {"checked": len(checked), "verified": sum(item["verified"] for item in checked),
             "failed": sum(item["status"] == "failed" for item in checked),

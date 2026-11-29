@@ -33,7 +33,7 @@ from output_contract import (
     required_contract_fields,
 )
 from parse_bib_sources import make_raw_library
-from sync_manuscript_citations import sync_manuscript
+from sync_manuscript_citations import apply_block_patches, sync_manuscript
 from tex_project import export_tex_project, prepare_tex_project, readable_tex
 from verify_citations import verify_citations
 from word_citations import embedded_word_records, prepare_word
@@ -270,6 +270,18 @@ def run_finalize(
         change_records: list = []
         checks_map: Dict[str, Any] = {"inputs_readable": False}
     else:
+        patch_integrity = None
+        patch_issues: list = []
+        block_patch_log: list = []
+        block_patches = review.get("block_patches")
+        if isinstance(block_patches, list) and block_patches:
+            bm_path = work_dir / "block_manifest.json"
+            bm = _load_json(bm_path) if bm_path.is_file() else None
+            edited_input_ms, patch_integrity = apply_block_patches(edited_input_ms, block_patches, bm, block_patch_log, patch_issues)
+            if patch_issues:
+                for pi in patch_issues:
+                    must_fix.append({"check": "block_patch_integrity", **pi})
+            save_json("patch_integrity", patch_integrity)
         numbers = _declared_numbers(canonical)
         numbers.update(review.get("original_number_map", {}))
         sync = sync_manuscript(
@@ -326,6 +338,7 @@ def run_finalize(
             semantic_reviews=sem_reviews,
             evidence_root=root,
             formatted_bibliography=bib_path.read_text(encoding="utf-8"),
+            evidence_passages=materials["evidence_passages"],
         )
         audit = final_claim_audit(coverage, qa, resolutions=review.get("claim_resolutions", []), evidence_root=root)
         save_json("final_claim_audit", audit)
@@ -340,7 +353,7 @@ def run_finalize(
                 {**row, "sources": [{f: known[k].get(f) for f in ("cite_key", "title", "doi", "source_provenance")} for k in row["cite_keys"]]}
                 for row in retained
             ])
-        change_records = list(sync["change_log"])
+        change_records = list(block_patch_log) + list(sync["change_log"])
         if direct_edited:
             change_records.insert(0, {"action": "agent_direct_manuscript_edit", "source": str(active_draft_path.name)})
         save_json("change_log", change_records)

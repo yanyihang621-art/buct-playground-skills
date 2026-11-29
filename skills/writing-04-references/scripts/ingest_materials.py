@@ -47,56 +47,11 @@ def read_docx_paragraphs(path: Path) -> list[str]:
     return lines
 
 
-def _pdf_pages(path: Path, *, parse_out_dir: Path | None = None, ocr_mode: str = "off") -> tuple[list[str], dict | None]:
-    """Extract PDF pages in true column-reading order via parse_pdf, with fallback."""
-    try:
-        from parse_pdf import run_parse_pipeline
-        if parse_out_dir is not None:
-            parse_out_dir.mkdir(parents=True, exist_ok=True)
-            doc_data = run_parse_pipeline(path, parse_out_dir, ocr_mode=ocr_mode, save_crops=False)
-        else:
-            with tempfile.TemporaryDirectory(prefix="w04-pdf-") as tmp:
-                doc_data = run_parse_pipeline(path, Path(tmp), ocr_mode=ocr_mode, save_crops=False)
-        if doc_data.get("status") != "refused" and doc_data.get("blocks"):
-            by_page: dict[int, list[str]] = {}
-            tables_by_id = {t["table_id"]: t for t in doc_data.get("tables", [])}
-            for blk in doc_data.get("blocks", []):
-                role = blk.get("role", "body")
-                if role in ("figure_text", "publication_notice"):
-                    continue
-                pno = int(blk.get("page") or 1)
-                if role == "table_ref":
-                    tab = tables_by_id.get(blk.get("table_id"))
-                    txt = (tab.get("markdown") or tab.get("caption") or "") if tab else blk.get("text", "")
-                else:
-                    txt = blk.get("structured_text") or blk.get("text") or ""
-                if txt.strip():
-                    by_page.setdefault(pno, []).append(txt.strip())
-            page_count = max([doc_data.get("diagnostics", {}).get("page_count", 0), *by_page.keys(), 0])
-            pages = ["\n".join(by_page.get(p, [])) for p in range(1, page_count + 1)]
-            if any(p.strip() for p in pages):
-                return pages, doc_data
-    except Exception:
-        pass
-
-    try:
-        import fitz
-    except ImportError:
-        fitz = None
-    if fitz is not None:
-        with fitz.open(path) as document:
-            if document.needs_pass:
-                raise ValueError("encrypted_pdf")
-            return [page.get_text("text") for page in document], None
-    command = shutil.which("pdftotext")
-    if command:
-        run = subprocess.run([command, "-layout", "-enc", "UTF-8", str(path), "-"], capture_output=True, timeout=60, check=True)
-        return run.stdout.decode("utf-8").rstrip("\f").split("\f"), None
-    try:
-        from pypdf import PdfReader
-    except ImportError as exc:
-        raise ValueError("PDF extraction requires PyMuPDF, pdftotext or pypdf") from exc
-    return [page.extract_text() or "" for page in PdfReader(path).pages], None
+def _pdf_pages(path: Path, *, parse_out_dir: Path | None = None, ocr_mode: str = "off") -> tuple[list[str], list[dict]]:
+    """Extract PDF pages and block anchors in true column-reading order via lightweight pdf_reader."""
+    del parse_out_dir, ocr_mode
+    from pdf_reader import extract_pdf_passages
+    return extract_pdf_passages(path)
 
 
 def _document_text(path: Path, *, parse_work_dir: Path | None = None, ocr_mode: str = "off") -> tuple[str, list[dict]]:
@@ -104,19 +59,9 @@ def _document_text(path: Path, *, parse_work_dir: Path | None = None, ocr_mode: 
         paragraphs = read_docx_paragraphs(path)
         return "\n".join(paragraphs), [{"paragraph": n, "text": p} for n, p in enumerate(paragraphs, 1) if p.strip()]
     if path.suffix.lower() == ".pdf":
-        sub = (parse_work_dir / re.sub(r"[^A-Za-z0-9_.-]", "_", path.stem)) if parse_work_dir else None
-        pages, doc_data = _pdf_pages(path, parse_out_dir=sub, ocr_mode=ocr_mode)
-        if doc_data and doc_data.get("blocks"):
-            locs = []
-            for blk in doc_data["blocks"]:
-                if blk.get("role") in ("figure_text", "publication_notice"):
-                    continue
-                txt = blk.get("structured_text") or blk.get("text") or ""
-                if txt.strip():
-                    locs.append({"page": blk["page"], "anchor": blk["block_id"], "text": txt})
-            if locs:
-                return "\n".join(pages), locs
-        return "\n".join(pages), [{"page": n, "text": page} for n, page in enumerate(pages, 1)]
+        del parse_work_dir, ocr_mode
+        pages, locs = _pdf_pages(path)
+        return "\n".join(pages), locs
     text = read_source_text(path)
     return text, [{"line": n, "text": line} for n, line in enumerate(text.splitlines(), 1) if line.strip()]
 

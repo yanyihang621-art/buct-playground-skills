@@ -15,15 +15,169 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from build_evidence import apply_contract, copy_sources, project_contract_result, publish_exports, source_diff
-from build_latex_result import build_measurements, copy_build_logs, copy_unbuilt_project, empty_build, publish, read_object, review_data, select_engine
+from build_evidence import apply_contract, copy_sources, project_contract_result, publish_exports, source_diff, summarize_diff_integrity
 from compile_latex import compile_latex_project
+from contract_delivery import pick_status_value
 from inspect_project import inspect_latex_project
 from lint_and_fix_tex import lint_and_fix_project
 from manuscript_checks import check_manuscript
-from output_contract import pick_status_value
-from tex_utils import write_json_atomic
+from tex_utils import sha256_file, write_json_atomic
 from verify_manuscript import verify
+
+
+def read_object(path: Path) -> Dict[str, Any]:
+    obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(obj, dict):
+        raise ValueError(f"Expected a JSON object in {path}")
+    return obj
+
+
+def empty_build() -> Dict[str, Any]:
+    return {
+        "manifest": {
+            "schema_version": "writing-13-build-manifest/v1", "status": "failed",
+            "engine": "undetermined", "bib_tool": None, "main_tex": None,
+            "passes_executed": [], "page_count": 0, "pdf_sha256": None,
+            "rendered_unresolved_markers": [], "previews": [], "output_pdf": None, "repro_command": None,
+        },
+        "diagnostics": {
+            "schema_version": "writing-13-diagnostics/v1", "error_count": 1, "warning_count": 0,
+            "diagnostics": [], "rerun_requested": False, "has_undefined_refs": False,
+            "has_undefined_cites": False, "overfull_hbox_count": 0, "root_causes": [{"category": "missing_main_tex"}],
+        },
+    }
+
+
+def select_engine(pmap: dict, hint: Optional[str]) -> str:
+    engine = str(hint or pmap.get("recommended_engine", "pdflatex")).strip().lower()
+    if engine not in {"pdflatex", "xelatex", "lualatex"}:
+        raise ValueError(f"Unsupported TeX engine {engine!r}")
+    return engine
+
+
+def _safe_main_hint(root: Path, hint: Optional[str]) -> Optional[str]:
+    if not hint:
+        return None
+    path = (root / hint).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("main_tex must be inside the source project")
+    return path.relative_to(root).as_posix()
+
+
+def copy_build_logs(build: dict, root: Path, pmap: dict, evidence: Path, name: str) -> None:
+    if not pmap.get("found"):
+        return
+    main = root / pmap["main_tex"]
+    paths = []
+    for ext in (".log", ".blg"):
+        log = main.with_suffix(ext)
+        if log.is_file():
+            dest = evidence / (name + ext)
+            shutil.copy2(log, dest)
+            paths.append("evidence/" + dest.name)
+    build["diagnostics"]["log_file"] = next((p for p in paths if p.endswith(".log")), None)
+    build["diagnostics"]["log_files"] = paths
+    build["manifest"]["build_logs"] = paths
+
+
+def build_measurements(build: dict, found: bool, *, skipped: bool = False) -> Dict[str, Any]:
+    if skipped:
+        return {"attempted": False, "reason": "Original build deferred during the draft pass."}
+    if not found:
+        return {"attempted": False, "reason": "No matching TeX entrypoint in this revision."}
+    manifest, diag = build["manifest"], build["diagnostics"]
+    return {
+        "attempted": bool(manifest["passes_executed"]),
+        "entrypoint": manifest["main_tex"], "engine": manifest["engine"],
+        "version": manifest.get("engine_version"), "status": manifest["status"],
+        "passes": [{"tool": p["tool"], "exit_code": p["returncode"]} for p in manifest["passes_executed"]],
+        "error_count": diag["error_count"], "warnings": diag["warning_count"],
+        "overfull_hboxes": diag["overfull_hbox_count"],
+        "page_boundary_check": manifest.get("layout_audit", {}).get("status", "unverified"),
+        "unresolved_keys": diag.get("unresolved_keys", []),
+        "page_count": manifest["page_count"], "pdf_sha256": manifest["pdf_sha256"],
+        "diagnostic_logs": manifest.get("build_logs", []),
+    }
+
+
+def review_data(report: dict) -> None:
+    for field in ("source_mapping", "task_checks", "change_records", "uncertainties", "confirmed_comments"):
+        entries = report.get(field, [])
+        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+            raise ValueError(f"report.{field} must be a list of objects")
+    if not isinstance(report.get("contract_values", {}), dict):
+        raise ValueError("report.contract_values must be an object")
+
+
+def copy_unbuilt_project(source: Path, dest: Path, hint: Optional[str], build_cwd: Optional[str]) -> Dict[str, Any]:
+    pmap = inspect_latex_project(source, main_tex_hint=_safe_main_hint(source, hint), build_cwd_hint=build_cwd)
+    omit = []
+    if pmap.get("found"):
+        main = Path(pmap["main_tex"])
+        omit = [main.with_suffix(ext) for ext in (".pdf", ".log", ".blg", ".out")]
+    copy_sources(source, dest, skip_case=True, omit=omit)
+    return pmap
+
+
+def publish(stage: Path, output: Path) -> None:
+    core = {"evidence", "previews", "latex_project"}
+    names = sorted(core)
+    extras = {
+        p.relative_to(stage).as_posix(): sha256_file(p)
+        for p in sorted(stage.rglob("*"))
+        if p.relative_to(stage).parts[0] not in core and p.relative_to(stage) != Path("result.json") and p.is_file()
+    }
+    names.extend(extras)
+    ledger = Path("evidence") / "published_files.json"
+    if (output / ledger).is_file():
+        for rel, digest in read_object(output / ledger).items():
+            relative = Path(rel)
+            if (relative.is_absolute() or relative.anchor or ".." in relative.parts or not relative.parts
+                    or relative.parts[0] in core | {"result.json"} or relative.parts[0].startswith(".")):
+                continue
+            path = (output / rel).resolve()
+            if rel not in extras and path.is_relative_to(output) and path.is_file() and sha256_file(path) == digest:
+                names.append(rel)
+    write_json_atomic(stage / ledger, extras)
+    old = output / "evidence" / "delivery_record.json"
+    if not old.is_file():
+        old = output / "result.json"
+    if old.is_file():
+        old_artifacts = read_object(old).get("artifacts") or {}
+        if isinstance(old_artifacts, dict):
+            if old_artifacts.get("evidence_checks_json") == "evidence_checks.json" and "evidence_checks.json" not in names:
+                names.append("evidence_checks.json")
+            old_pdf = old_artifacts.get("output_pdf")
+            if isinstance(old_pdf, str):
+                path = (output / old_pdf).resolve()
+                if path.parent == output and path.suffix.lower() == ".pdf" and path.name not in names:
+                    names.append(path.name)
+    names.append("result.json")
+    backup = stage / ".previous"
+    backup.mkdir()
+    installed, saved = [], []
+    try:
+        for name in names:
+            target = output / name
+            if (not target.resolve().is_relative_to(output) or target.is_symlink()
+                    or any(p.is_symlink() for p in target.parents if p.is_relative_to(output))):
+                raise ValueError(f"Refusing to publish through a symlink at {target}")
+            if name not in core and target.is_dir():
+                raise ValueError(f"Requested file conflicts with an existing directory: {target}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                (backup / name).parent.mkdir(parents=True, exist_ok=True)
+                target.replace(backup / name)
+                saved.append(name)
+            if (stage / name).exists():
+                (stage / name).replace(target)
+                installed.append(name)
+    except BaseException:
+        for name in reversed(installed):
+            (output / name).replace(stage / name)
+        for name in reversed(saved):
+            (backup / name).replace(output / name)
+        raise
 
 
 def run_finalize(
@@ -93,6 +247,7 @@ def run_finalize(
 
             shutil.copytree(final, delivery, dirs_exist_ok=True)
             file_changes, source_index = source_diff(original, delivery, evidence)
+            diff_integrity = summarize_diff_integrity(original, delivery, file_changes)
 
             built = empty_build()
             if pmap.get("found"):
@@ -146,6 +301,7 @@ def run_finalize(
             "original": build_measurements(init, original_map.get("found")),
             "revised": build_measurements(built, pmap.get("found")),
             "changed_source_files": [item["file"] for item in file_changes],
+            "diff_integrity": diff_integrity,
         })
         if rep_file.is_file():
             write_json_atomic(evidence / "case_review.json", report)
@@ -169,6 +325,8 @@ def run_finalize(
             warnings.append({"code": "static_lint_issue", **item})
         for item in diagnostics.get("root_causes", []):
             must_fix.append({"check": "compile_zero_errors", "code": "compile_root_cause", **item})
+            if manifest.get("status") == "failed":
+                warnings.append({"code": "compile_failed_honest_report", "category": item.get("category"), "message": item.get("message")})
         if unresolved:
             must_fix.append({"check": "zero_unresolved_refs_cites", "code": "rendered_unresolved_markers", "items": unresolved})
         if diagnostics.get("has_undefined_refs") or diagnostics.get("has_undefined_cites"):
@@ -293,6 +451,7 @@ def run_finalize(
                 "repro_verified": manifest.get("repro_verified"),
                 "reviewed_task_checks": len(checks),
                 "source_mapping_entries": len(report.get("source_mapping", [])),
+                "diff_integrity": diff_integrity,
             },
         }
         if evidence_checks is not None:

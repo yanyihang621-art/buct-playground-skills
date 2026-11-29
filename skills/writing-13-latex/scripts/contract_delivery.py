@@ -322,3 +322,110 @@ def artifact_path_errors(result, root, fields, schema):
                 yield f"{pointer(path)}: {exc}"
 
     return [error for key in fields if key in result for error in walk(result[key], (key,), [fields[key]])]
+
+
+def contract_specs(contract):
+    """Return top-level field schema specs in declaration order."""
+    if not isinstance(contract, dict):
+        return {item: {} for item in contract if isinstance(item, str)} if isinstance(contract, list) else {}
+    if "properties" in contract or any(k in contract for k in ("fields", "required_fields", "required")):
+        specs = {}
+        for key in ("required", "required_fields", "fields", "properties"):
+            val = contract.get(key)
+            if isinstance(val, dict):
+                specs.update(val)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, str):
+                        specs.setdefault(item, {})
+                    elif isinstance(item, dict) and isinstance(item.get("name") or item.get("field") or item.get("key"), str):
+                        specs[item.get("name") or item.get("field") or item.get("key")] = item
+        return specs
+    return {k: v for k, v in contract.items() if k not in ("$schema", "$id", "$defs", "definitions", "type", "description", "title", "additionalProperties")}
+
+
+def is_closed_contract(contract):
+    return isinstance(contract, dict) and contract.get("additionalProperties") is False and isinstance(contract.get("properties"), dict) and "patternProperties" not in contract
+
+
+def pick_status_value(contract, intent):
+    """Pick a status string matching contract enum for success|partial|unable."""
+    prefs = {
+        "success": ("success", "completed", "complete", "ok", "done", "ready"),
+        "partial": ("partial", "partially_completed", "partial_success", "incomplete"),
+        "unable": ("unable", "refused", "unverifiable", "failed", "error", "partial", "partially_completed"),
+    }.get(intent, ("partial",))
+    st_spec = contract_specs(contract).get("status")
+    if isinstance(st_spec, dict) and isinstance(st_spec.get("$ref"), str) and isinstance(contract, dict):
+        try:
+            st_spec = local_reference(contract, st_spec["$ref"])
+        except ValueError:
+            pass
+    enum_vals = st_spec.get("enum") if isinstance(st_spec, dict) else None
+    if isinstance(enum_vals, list) and enum_vals:
+        lower_map = {str(v).lower(): v for v in enum_vals}
+        for cand in prefs:
+            if cand in lower_map:
+                return str(lower_map[cand])
+        return str(enum_vals[0])
+    return prefs[0]
+
+
+def _default_spec_val(spec, root, depth=0):
+    if depth > 6 or not isinstance(spec, dict):
+        return "" if spec == "string" else ([] if spec == "array" else ({} if spec == "object" else None))
+    if isinstance(spec.get("$ref"), str) and isinstance(root, dict):
+        try:
+            spec = local_reference(root, spec["$ref"])
+        except ValueError:
+            pass
+    if "const" in spec:
+        return spec["const"]
+    if "default" in spec:
+        return spec["default"]
+    if isinstance(spec.get("enum"), list) and spec["enum"]:
+        return spec["enum"][0]
+    t = spec.get("type")
+    if isinstance(t, list):
+        t = next((c for c in ("string", "array", "object", "boolean", "number", "integer", "null") if c in t), None)
+    if t == "string":
+        return ""
+    if t == "array":
+        return []
+    if t == "boolean":
+        return False
+    if t == "object" or isinstance(spec.get("properties"), dict):
+        return {k: _default_spec_val(v, root, depth + 1) for k, v in (spec.get("properties") or {}).items()}
+    return None
+
+
+def build_skeleton(contract, case_id, status_intent="partial"):
+    specs = contract_specs(contract)
+    res = {name: _default_spec_val(spec, contract) for name, spec in specs.items()}
+    if "case_id" in specs or not is_closed_contract(contract):
+        res["case_id"] = case_id
+    if "status" in specs or not is_closed_contract(contract):
+        res["status"] = pick_status_value(contract, status_intent)
+    if "uncertainties" in specs and not isinstance(res.get("uncertainties"), list):
+        res["uncertainties"] = []
+    return res
+
+
+def format_contract_tree(contract, max_len=24000):
+    if not contract:
+        return "(no output_contract declared; open result.json)"
+    specs = contract_specs(contract)
+    lines = [f"mode: {'CLOSED (additionalProperties:false)' if is_closed_contract(contract) else 'OPEN'}"]
+    for name, spec in specs.items():
+        if isinstance(spec, dict):
+            if "enum" in spec:
+                t_desc = f"enum{spec['enum']}"
+            elif isinstance(spec.get("properties"), dict):
+                t_desc = "{" + ", ".join(spec["properties"].keys()) + "}"
+            else:
+                t_desc = str(spec.get("type", "any"))
+        else:
+            t_desc = str(spec or "any")
+        lines.append(f"  - {name}: {t_desc}")
+    out = "\n".join(lines)
+    return out[:max_len] + ("\n  ...(truncated)" if len(out) > max_len else "")

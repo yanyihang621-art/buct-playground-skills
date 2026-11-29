@@ -6,11 +6,13 @@
     "metadata_patches": {}
   },
   "original_number_map": {},
+  "block_patches": [],
   "claim_reviews": [
     {
       "cite_key": "example_key",
       "claim_quote": "short verbatim substring from the cited sentence",
       "verdict": "supported",
+      "evidence_state": "verified_exact_match",
       "source_field": "abstract",
       "source_quote": "verbatim supporting substring from title, abstract, or evidence_file",
       "reason": "Specific justification connecting claim quantity/direction/scope to source."

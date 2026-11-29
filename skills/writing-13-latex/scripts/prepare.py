@@ -17,9 +17,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from compile_latex import compile_latex_project
+from contract_delivery import build_skeleton, format_contract_tree, is_closed_contract, pick_status_value
 from inspect_project import inspect_latex_project
 from lint_and_fix_tex import lint_and_fix_project
-from output_contract import build_skeleton, format_contract_tree, is_closed_contract, pick_status_value
 from prepare_case import stage
 from tex_utils import write_json_atomic, write_text_lf
 
