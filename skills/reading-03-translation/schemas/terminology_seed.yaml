@@ -1,5 +1,5 @@
 version: "1.0"
-description: "Bilingual EN->ZH scientific literature terminology seed & connective/negation rules."
+description: "Reference English-to-Chinese scientific terminology and polarity cues. Case-supplied terminology takes precedence."
 terms:
   - term_en: "catalytic selectivity"
     term_zh: "催化选择性"

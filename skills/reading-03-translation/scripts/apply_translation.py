@@ -26,17 +26,21 @@ _PLACEHOLDER_OR_CITE_RE = re.compile(
 )
 
 
-def verbatim_allowed(seg: Dict[str, Any], glossary_entries: List[Dict[str, Any]]) -> bool:
+def verbatim_allowed(seg: Dict[str, Any], glossary_entries: List[Dict[str, Any]], target_lang="zh-CN") -> bool:
     """Identify source-only material such as references, bare formulae or locked identifiers."""
-    if seg.get("auto_verbatim") or seg.get("role") in VERBATIM_ROLES:
+    if seg.get("role") in VERBATIM_ROLES:
         return True
     text = seg.get("masked_text", seg.get("source_text", ""))
+    if target_lang.lower().startswith("en") and HAN_RE.search(text):
+        return False
+    if any(e.get("status") == "locked" for e in _find_locked_terms_in_source(text, glossary_entries)):
+        return False
+    if seg.get("auto_verbatim"):
+        return True
     text = re.sub(r"__(?:EQ|CIT|REF|NUM)_\d+__", "", text)
     for entry in glossary_entries:
         if entry.get("status") == "keep_verbatim":
             text = re.sub(rf"(?<![\w-]){re.escape(entry['source_term'])}(?![\w-])", "", text)
-    if any(e.get("status") == "locked" for e in _find_locked_terms_in_source(text, glossary_entries)):
-        return False
     if not LATIN_WORD_RE.search(text):
         return True
     single = text.strip(" .()[]")
@@ -49,7 +53,7 @@ def copied_prose(
     glossary_entries: List[Dict[str, Any]],
     target_lang: str = "zh-CN",
 ) -> bool:
-    if verbatim_allowed(seg, glossary_entries):
+    if verbatim_allowed(seg, glossary_entries, target_lang):
         return False
     if target_lang.lower().startswith("en"):
         if not re.search(r"[A-Za-z]{2,}", target):
@@ -76,7 +80,37 @@ def restore_protected_tokens(text: str, protected_tokens: Dict[str, str]) -> str
     return out
 
 
-def align_sentences(seg, target, authored=None):
+def clause_order(sources, targets, terms=()):
+    """Match distinct clause subjects via shared identifiers or attested bilingual terms, independently of quantities."""
+    if len(sources) < 2 or len(sources) != len(targets):
+        return None
+    order = []
+    for i, source in enumerate(sources):
+        anchors = []
+        for identifier in re.findall(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9_-]*(?![A-Za-z0-9])", source):
+            if identifier in {"I", "THE"} or (identifier == "A" and source.startswith("A ")):
+                continue
+            anchors.append((identifier, identifier))
+        for term in terms:
+            if term.get("core_zh") or term.get("target_zh"):
+                anchors.append((term["source_term"], term.get("core_zh") or term["target_zh"]))
+        possible = set()
+        for en, translated in anchors:
+            token = re.compile(rf"(?<![A-Za-z0-9-]){re.escape(en)}(?![A-Za-z0-9-])", re.I if len(en) > 1 else 0)
+            if not token.search(source) or any(token.search(other) for j, other in enumerate(sources) if i != j):
+                continue
+            match_target = re.compile(re.escape(translated) if HAN_RE.search(translated) else
+                                      rf"(?<![A-Za-z0-9-]){re.escape(translated)}(?![A-Za-z0-9-])")
+            locations = [j for j, tgt in enumerate(targets) if match_target.search(tgt)]
+            if len(locations) == 1:
+                possible.add(locations[0])
+        if len(possible) != 1:
+            return None
+        order.append(possible.pop())
+    return order if len(set(order)) == len(targets) else None
+
+
+def align_sentences(seg, target, authored=None, terms=()):
     """Align prose with source offsets; an authored clause may span several Chinese sentences."""
     if seg.get("role") not in {"body", "abstract", "caption", "footnote", "table_cell", "table_note"}:
         return []
@@ -92,9 +126,30 @@ def align_sentences(seg, target, authored=None):
         parts = [s.strip() for s in re.findall(r"[^。！？]+[。！？]*", target) if s.strip()]
     if len(parts) != len(spans) or any(not part.strip() for part in parts):
         return []
+    source_parts = [src[a:b] for a, b in spans]
+    order = None if authored is not None else clause_order(source_parts, parts, terms)
+    if order is not None:
+        parts = [parts[i] for i in order]
     return [{"sentence_id": f"{seg['segment_id']}.s{i}", "source_start": a, "source_end": b,
              "source_text": src[a:b], "target_text": zh}
             for i, ((a, b), zh) in enumerate(zip(spans, parts), 1)]
+
+
+def sentence_offsets(seg):
+    """Return exact source/target ranges for established sentence pairs in source order."""
+    rows, occupied = [], set()
+    for pair in seg.get("sentence_alignment", []):
+        target = pair.get("target_text")
+        if not target:
+            return []
+        match = next((m for m in re.finditer(re.escape(target), seg["target_text"])
+                      if m.span() not in occupied), None)
+        if match is None:
+            return []
+        occupied.add(match.span())
+        rows.append({"sentence_id": pair["sentence_id"], "source": [pair["source_start"], pair["source_end"]],
+                     "target": list(match.span())})
+    return rows
 
 
 def _find_locked_terms_in_source(source_text: str, glossary_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -156,13 +211,16 @@ def _render_bilingual_markdown(doc: Dict[str, Any]) -> str:
 
     entries = doc.get("glossary", {}).get("entries", [])
     if entries:
-        lines.append("## 锁定术语表 (Locked Terminology Glossary)")
-        lines.append("| Term ID | 原文术语 | 锁定译名 | 状态 | 首次出现 |")
+        lines.append("## 术语表")
+        lines.append("| ID | 原文术语 | 译名 | 来源与约束 | 首次出现 |")
         lines.append("|---|---|---|---|---|")
+        origin_labels = {"case": "案例指定", "translator": "译者建议", "seed": "参考词库", "source_abbreviation": "原文缩写"}
         for e in entries:
             fs = e.get("first_seen") or {}
             loc = str(fs.get("block_id", ""))
-            lines.append(f"| `{e['term_id']}` | {e['source_term']} | {e['target_zh']} | `{e['status']}` | {loc} |")
+            origin = origin_labels.get(e.get("origin"), e.get("origin") or "")
+            constraint = "建议" if e["status"] == "proposed" else "固定"
+            lines.append(f"| {e['term_id']} | {e['source_term']} | {e['target_zh']} | {origin}（{constraint}） | {loc} |")
         lines.append("")
 
     lines.append("## 双语段落对照 (Bilingual Aligned Segments)")
@@ -172,6 +230,11 @@ def _render_bilingual_markdown(doc: Dict[str, Any]) -> str:
         lines.append(f"### {anchor}")
         lines.append(f"- **SRC:** {seg['source_text']}")
         lines.append(f"- **TGT:** {seg['target_text']}")
+        offsets = sentence_offsets(seg)
+        if len(offsets) > 1:
+            mapping = [f"s{i} {p['source'][0]}–{p['source'][1]} → {p['target'][0]}–{p['target'][1]}"
+                       for i, p in enumerate(offsets, 1)]
+            lines.append("- 原文 → 译文字符区间（从 0 开始，终点不含）：" + "；".join(mapping))
         if seg.get("rationale"):
             lines.append(f"- *说明:* {seg['rationale']}")
         lines.append("")
@@ -270,12 +333,15 @@ def apply_translations(
     overrides: Dict[str, Dict[str, Any]] = {}
     if isinstance(translations_override, dict):
         if "segments" in translations_override and isinstance(translations_override["segments"], list):
-            for item in translations_override["segments"]:
+            for index,item in enumerate(translations_override["segments"]):
                 if isinstance(item, dict) and item.get("segment_id"):
                     key = str(item["segment_id"])
                     if key in overrides:
                         uncertainties.append({"code": "duplicate_translation_id", "segment_id": key, "severity": "high", "message": "Two draft rows share this ID."})
                     overrides[key] = item
+                else:
+                    uncertainties.append({"code": "malformed_translation_row", "index": index, "severity": "high",
+                                          "message": "Each draft row needs an original segment_id."})
         else:
             for k, v in translations_override.items():
                 if k not in ("contract_values", "glossary_additions", "fields"):
@@ -294,7 +360,8 @@ def apply_translations(
         role = seg.get("role", "body")
         src = seg["source_text"]
         tokens = seg.get("protected_tokens", {})
-        locked_used = [e["source_term"] for e in _find_locked_terms_in_source(src, glossary_entries)]
+        locked_used = [e["source_term"] for e in _find_locked_terms_in_source(src, glossary_entries)
+                       if e.get("status") in ("locked", "keep_verbatim")]
 
         ov = overrides.get(sid, {})
         supplied = ov.get("target_text")
@@ -312,8 +379,11 @@ def apply_translations(
                     tgt = joined
             else:
                 clauses = []
+            if len(clauses) != len(sentence_spans(src)):
+                uncertainties.append({"code": "invalid_sentence_targets", "segment_id": sid, "severity": "high",
+                                      "message": "The supplied clause map needs one nonempty part per source sentence."})
         rationale = str(ov.get("rationale") or "")
-        if verbatim_allowed(seg, glossary_entries) and not tgt:
+        if verbatim_allowed(seg, glossary_entries, target_lang) and not tgt:
             tgt, seg_status = src, "verbatim"
             rationale = "原样保留文献标识、公式或无需转译的内容。"
         elif not tgt or copied_prose(seg, tgt, glossary_entries, target_lang=target_lang):
@@ -325,7 +395,7 @@ def apply_translations(
             seg_status = "uncertain"
             uncertainties.append({"code": "translator_review", "segment_id": sid, "pages": [seg["page"]], "message": rationale or "译者标记此段待复核。"})
         else:
-            seg_status = "verbatim" if tgt == src and verbatim_allowed(seg, glossary_entries) else "translated"
+            seg_status = "verbatim" if tgt == src and verbatim_allowed(seg, glossary_entries, target_lang) else "translated"
 
         if role == "title" and title_en is None:
             title_en = src
@@ -348,7 +418,7 @@ def apply_translations(
                 "status": seg_status,
                 "source_blocks": seg.get("source_blocks", []),
                 "source_locator": seg.get("source_locator", {}),
-                "sentence_alignment": align_sentences(seg, tgt, clauses),
+                "sentence_alignment": align_sentences(seg, tgt, clauses, glossary_entries),
                 **({"table_id": seg["table_id"]} if "table_id" in seg else {}),
             }
         )

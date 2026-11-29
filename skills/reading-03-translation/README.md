@@ -1,34 +1,36 @@
-# 阅读 03 · 文献翻译 (`reading-03-translation`)
+# 阅读 03 · 文献翻译
 
-本 Skill 面向科研文献（PDF / DOCX / Markdown / JSON / XML / HTML / TeX / CSV）的英译中与双语对照交付。通过布局还原、自动跳过不可译元素与纯数值表格单元格、术语加锁、数值/公式/引文/否定/谦抑词保护以及 8 项确定性 QA 校验，生成双语 Markdown/HTML、纯中文稿、术语表、证据溯源和紧凑 `result.json`。完整三步命令见 [SKILL.md](SKILL.md)。
+将论文或指定范围译成可编辑的逐段双语稿。支持 PDF、Markdown、TXT、DOCX 和含原文的 JSON。PDF 保留页码与版面定位，结构化文本保留段落或字段定位。三个运行步骤和 Harbor 路径见 [SKILL.md](SKILL.md)。
 
-## 运行环境与入口脚本
+## 在本地运行
 
-- **本地验证环境**：Python 3.13.9、PyMuPDF、Pillow、PyYAML、pdfplumber、pypdf（Harbor 镜像按内置依赖运行，统一使用 `PYTHONDONTWRITEBYTECODE=1` / `python3 -B`）。
-- **标准三步 CLI**：
-  1. `scripts/prepare.py`：解析多源材料、识别版面阅读顺序（双栏 XY-cut、去断词连字符、隔离页眉页脚与插图内文字）、切分翻译单元、提取文档级锁定术语与自定义术语，生成 `/app/work/r03/case_brief.md`、`answer_template.json`，并写入早期检查点 `/app/output/result.json`。
-  2. `scripts/read_batch.py`：按批次读取可译段落（默认每批 20 段，自动跳过作者列表、参考文献、纯公式和纯数值单元格），附带前后跨窗语境、`must_preserve` 约束清单与命中锁定术语。
-  3. `scripts/finalize.py`：合并 `/app/work/r03/drafts/*.json`（及可选 `answer.json`）或 `--translations-json`，还原占位符、生成 `translation/{bilingual.md,bilingual.html,zh_only.md,bilingual_doc.json,glossary.json,qa_report.json}`，执行 8 项确定性校验并输出精简版 `/app/output/result.json`。
+需要 Python 3.10+。处理 PDF 依赖 PyMuPDF、pdfplumber 与 pypdf，词库使用 PyYAML，扫描件可使用 Pillow、pytesseract 及系统 Tesseract（安装相应源语言识别数据）。本地验证使用 PyMuPDF 1.27.2.3、pdfplumber 0.11.10、pypdf 6.13.2、Pillow 12.2.0、PyYAML 6.0.3。可用 `python -m pip install pymupdf pdfplumber pypdf pillow pyyaml pytesseract` 安装 Python 依赖，Harbor 使用镜像预装环境。本例用一行合成原文演示术语、数字、草稿和合同。
 
-## 质量保障要点
-
-1. **高信噪比切分**：默认 `max_chars=1400` 保持整段学术逻辑连贯；自动隔离插图标签（`figure_text`）与出版脚注（`publication_notice`），纯数值/代码表格单元格标为 `auto_verbatim` 不打扰译者。
-2. **自然学术中文校验**：允许中文自然合句断句、逗号连接以及中文化交叉引用（`Table 2` -> `表 2`、`Fig. 1` -> `图 1`、`Section 3` -> `第 3 节`）与数值格式等价（`.5` == `0.5`、`1,000` == `1000`），避免硬阻塞自然译文；对真实漏句、否定遗漏、数值篡改与锁定术语漂移精准报错。
-3. **跨学科术语防误锁**：`terminology_seed.yaml` 中的单字高频普通词仅在文档出现 >= 2 个同领域锚点术语时才自动锁定，防止催化/生物术语在机器学习等论文上误锁；案例 `custom_glossary` 始终无条件优先锁定。
-4. **状态诚实分离**：`parse_status`（`ok|partial|unverifiable|refused`）与 `case_status`（`complete|incomplete|partial|refused`）严格由文档质量、作用域完成度和 7 项 QA 检验计算得出。
-
-## 可复跑最小示例与自测
-
-示例文件位于 [`examples/`](examples/)（合成样例，仅作接口演示）：
-
-```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/prepare.py --input examples --case examples/example_case.json --work /tmp/r03_ex/work --out /tmp/r03_ex/out
-PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/read_batch.py --work /tmp/r03_ex/work --start 0 --count 20
-PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/finalize.py --input examples --case examples/example_case.json --work /tmp/r03_ex/work --out /tmp/r03_ex/out --translations-json examples/example_draft.json --strict
+```sh
+python3 -B scripts/prepare.py --input examples --case examples/example_case.json --work /tmp/r03-demo/work --out /tmp/r03-demo/out
+python3 -B scripts/read_batch.py --work /tmp/r03-demo/work --start 0
+python3 -B scripts/finalize.py --input examples --case examples/example_case.json --work /tmp/r03-demo/work --out /tmp/r03-demo/out --translations-json examples/example_draft.json --strict
 ```
 
-合成回归测试覆盖：双栏/跨页/复杂表格、加密/扫描/乱码 PDF、长段切分边界、术语防误锁、数值等价与引用中文化、中文逗号合句容忍，以及漏句/错位/照抄/捏造数值/确定化谦抑词等负例。本地验证指标见 [benchmarks/validator_benchmark.md](benchmarks/validator_benchmark.md)：
+[示例输入](examples/example_case.json) · [译者草稿](examples/example_draft.json) · [示例输出](examples/example_result.json)
 
-```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/self_test.py --out-dir ../reading03-test-output --compare-baseline
+## 换一篇论文
+
+将原材料和 `case.json` 放在输入目录，使用 `target_file` 指向论文。可用 `translation_scope` 限定章节、页码或原段号；自然语言任务放入同目录 `task.md`。案例词表使用 `{"custom_glossary":{"upper layer":"上层"}}`，也支持案例声明的外部词表。帮助信息提供各脚本选项。对于多篇材料使用不同文件标识，每个案例使用独立的工作、输出目录。
+
+每个待译段都有稳定 ID。草稿记录 `segment_id`、`target_text`，按需补充逐句译文、译法依据及不确定标记。大窗受预计源文及译文长度约束。跨页段的证据保留多个位置，费用与时间取决于材料和模型。扫描全文、严重损坏的公式，以及技术名词释义存在多种可能的场合需要人工回看。
+
+`result.json` 按案例合同输出字段。通常 `translation/bilingual.md` 供阅读，`glossary.json` 区分指定译名和候选译名，`qa_report.json` 指出可定位的问题；三者位于同一交付子目录。需单语稿、HTML 或完整 JSON 时在案例中声明。完整解析索引及详细核验数据保存在工作目录。原始单命令入口仍可运行：
+
+```sh
+python3 -B scripts/build_translation_result.py --input examples --case examples/example_case.json --work-dir /tmp/r03-legacy/work --result-out /tmp/r03-legacy/out/result.json --translations-json examples/example_draft.json --summary
 ```
+
+## 验证与维护
+
+```sh
+python3 -B scripts/self_test.py --out-dir /tmp/r03-selftest --compare-baseline
+python3 -B scripts/semantic_regression.py --out-dir /tmp/r03-semantics
+```
+
+词表条目维护在 [terminology_seed.yaml](schemas/terminology_seed.yaml)。解读升降分、真实论文的对照范围及可重复的质量测试见 [本地验证](benchmarks/validator_benchmark.md)。示例为合成输入，大会固定案例由平台评测。

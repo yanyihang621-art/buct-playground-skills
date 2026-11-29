@@ -234,4 +234,3 @@ def docx_units(path):
                 lines = ["| " + " | ".join(row) + " |" for row in rows]
                 lines.insert(1, "| " + " | ".join("---" for _ in rows[0]) + " |")
                 yield "\n".join(lines), {"docx_table": t_count}
-

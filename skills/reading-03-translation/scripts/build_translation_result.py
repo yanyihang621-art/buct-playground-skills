@@ -13,14 +13,15 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from apply_translation import apply_translations, write_rendered_outputs
+from apply_translation import apply_translations
 from extract_terms import extract_glossary
 from ingest_source import ingest_input
 from material_sources import read_case, read_glossary_files
-from output_contract import contract_specs, pick_status_value
+from output_contract import contract_specs, field_conforms, pick_status_value
 from pdf_utils import write_json_atomic
-from segment_and_protect import segment_document, select_scope
+from segment_and_protect import read_task_text, segment_document, select_scope
 from translation_contract import published_fields, resolve_contract
+from translation_delivery import aligned_rows, artifact_plan, public_qa, public_uncertainties, safe_relative_path, save_json, write_artifacts
 from verify_translation import verify_bilingual_translation
 
 
@@ -71,7 +72,7 @@ def _copy_crops(doc: Dict[str, Any], paper_root: Path, output_root: Path, paper_
                 visit(child)
         elif isinstance(item, dict):
             for key, val in item.items():
-                if key == "crop_path" and isinstance(val, str) and val:
+                if key in {"crop_path", "image_path"} and isinstance(val, str) and val:
                     src = Path(val).resolve()
                     if src.is_file() and src.is_relative_to(paper_root):
                         relative = Path("translation", "sources", paper_id) / src.relative_to(paper_root)
@@ -107,7 +108,7 @@ def _source_document(manifest: Dict[str, Any], output_root: Path) -> Dict[str, A
                     row[key] = prefix + row[key]
         document["blocks"].extend(doc.get("blocks", []))
         document["tables"].extend(doc.get("tables", []))
-        document["uncertainties"].extend(doc.get("uncertainties", []))
+        document["uncertainties"].extend({"source": paper["source_file"], **u} for u in doc.get("uncertainties", []))
         document["sources"].append({
             key: paper[key] for key in ("paper_id", "source_file", "format", "title", "status")
         })
@@ -116,6 +117,8 @@ def _source_document(manifest: Dict[str, Any], output_root: Path) -> Dict[str, A
         status = "refused"
         if not papers and not document["uncertainties"]:
             document["uncertainties"].append({"code": "no_source_material", "detail": "No translation target could be located."})
+    elif all(s in ("unverifiable", "refused") for s in available):
+        status = "unverifiable"
     elif any(s not in ("success", "completed") for s in available) or manifest["issues"]:
         status = "partial"
     else:
@@ -133,15 +136,9 @@ def _attach_locators(segments: Dict[str, Any], document: Dict[str, Any]) -> None
         if "table_id" in seg:
             where["table_id"] = seg["table_id"]
         seg["source_locator"] = where
-        chain = []
-        seen = set()
-        while item and item.get("block_id") not in seen:
-            seen.add(item.get("block_id"))
-            if item.get("source_locator"):
-                chain.append(item["source_locator"])
-            item = blocks.get(item.get("continued_by"))
+        chain = [row["source_locator"] for row in seg.get("source_blocks", []) if row.get("source_locator")]
         if len(chain) > 1:
-            seg["source_spans"] = chain
+            seg.setdefault("source_spans", chain)
 
 
 def _detect_langs(case: Dict[str, Any]) -> tuple[str, str]:
@@ -155,7 +152,7 @@ def run_translation_pipeline(
     work_dir: str | Path,
     result_path: Optional[str | Path] = None,
     case_path: Optional[str | Path] = None,
-    translations_json: Optional[str | Path] = None,
+    translations_json: Optional[str | Path | dict] = None,
     ocr_mode: str = "auto",
     prepare_only: bool = False,
     force_publish: bool = False,
@@ -167,13 +164,17 @@ def run_translation_pipeline(
     final = output_root / "translation"
     case = read_case(Path(input_path), case_path)
     src_lang, tgt_lang = _detect_langs(case)
+    task_text = read_task_text(input_path, case_path)
+    artifacts = artifact_plan(case, task_text)
 
     manifest = ingest_input(
         input_path, work / "ingest", case_path=case_path, ocr_mode=ocr_mode,
-        save_crops=True, excluded_dirs=(stage, final),
+        save_crops=bool(case.get("save_crops") is True or case.get("visual_evidence") is True),
+        excluded_dirs=(stage, final),
     )
     document = _source_document(manifest, output_root)
-    overrides = read_draft(translations_json) if translations_json else {}
+    overrides = (translations_json if isinstance(translations_json, dict) else
+                 read_draft(translations_json) if translations_json else {})
     if not isinstance(overrides, dict):
         raise ValueError("translations JSON must be a segment map or an object containing segments")
     input_root = Path(input_path)
@@ -184,16 +185,21 @@ def run_translation_pipeline(
         if document["status"] == "success":
             document["status"] = "partial"
     custom: Dict[str, str] = {}
-    for term_map in (overrides.get("glossary_additions", {}), file_terms, case.get("custom_glossary", {})):
+    for term_map in (file_terms, case.get("custom_glossary", {})):
         if not isinstance(term_map, dict) or not all(
             isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in term_map.items()
         ):
             raise ValueError("Expected a mapping from source terms to nonempty target glossary terms")
         custom.update(term_map)
-    glossary = extract_glossary(document, custom_glossary=custom)
-    segments = segment_document(document)
+    suggested = overrides.get("glossary_additions", {})
+    if not isinstance(suggested, dict) or not all(isinstance(k, str) and isinstance(v, str) and v.strip()
+                                                  for k, v in suggested.items()):
+        raise ValueError("glossary_additions must map source terms to nonempty target terms")
+    glossary = extract_glossary(document, custom_glossary=custom, recommended_terms=suggested)
+    locked_terms = {e["source_term"]: e["target_zh"] for e in glossary["entries"] if e.get("status") == "locked"}
+    segments = segment_document(document, locked_terms=locked_terms)
     _attach_locators(segments, document)
-    segments = select_scope(segments, case)
+    segments = select_scope(segments, case, task_text=task_text)
     write_json_atomic(stage / "segments.json", segments)
     write_json_atomic(stage / "glossary.json", glossary)
     preparation = {
@@ -224,22 +230,11 @@ def run_translation_pipeline(
         report_status = "partial"
     bilingual["status"] = report_status
     bilingual["qa_report"] = qa
-    names = {
-        "document_json": "document.json",
-        "segments_json": "segments.json",
-        "glossary_json": "glossary.json",
-        "qa_report_json": "qa_report.json",
-    }
-    for key, product in (
-        ("document_json", document),
-        ("segments_json", segments),
-        ("glossary_json", glossary),
-        ("qa_report_json", qa),
-    ):
-        write_json_atomic(final / names[key], product)
-    rendered = write_rendered_outputs(bilingual, final)
-    names.update({key: Path(path).name for key, path in rendered.items()})
-    artifacts = {key: (Path("translation") / name).as_posix() for key, name in names.items()}
+    # Keep the full audit available for specific repairs and schema-driven exports.
+    # The published bilingual rows below cover every source ID.
+    save_json(stage / "document.json", document)
+    save_json(stage / "bilingual_doc.json", bilingual)
+    save_json(stage / "qa_full.json", qa)
     references = [
         {
             "segment_id": s["segment_id"],
@@ -254,7 +249,7 @@ def run_translation_pipeline(
         for s in bilingual["segments"]
     ]
     case_id = case.get("case_id") if case else None
-    uncertainties = list(bilingual["uncertainties"])
+    uncertainties = public_uncertainties(bilingual)
     if case and case_id is None:
         uncertainties.append({"code": "case_id_missing", "detail": "The input case has no case_id."})
         if report_status == "completed":
@@ -272,13 +267,14 @@ def run_translation_pipeline(
 
     contract = case.get("output_contract")
     specs = contract_specs(contract)
-    keep_full_segments_in_result = (
-        len(bilingual["segments"]) <= 120
-        or any(k in specs for k in ("segments", "bilingual_segments", "translations"))
-    )
+    compact_rows = aligned_rows(bilingual)
+    qa_digest = public_qa(qa)
+    tables = [{key: table[key] for key in ("table_id", "pages", "status", "caption_en", "caption_zh",
+               "col_paths_en", "col_paths_zh", "rows_en", "rows_zh", "notes_zh") if key in table}
+              for table in bilingual["tables_bilingual"]]
 
     result: Dict[str, Any] = {
-        "schema_version": "reading-03-translation-result/v2",
+        "schema_version": "reading-03-translation-result/v4",
         "challenge_id": "product-arena-01-5a9928c1",
         "case_id": case_id,
         "status": report_status,
@@ -287,23 +283,17 @@ def run_translation_pipeline(
         "source_lang": bilingual["source_lang"],
         "target_lang": bilingual["target_lang"],
         "sources": document["sources"],
-        "evidence": references if len(references) <= 120 or "evidence" in specs else references[:20],
-        "segments": bilingual["segments"] if keep_full_segments_in_result else bilingual["segments"][:10],
-        "tables_bilingual": bilingual["tables_bilingual"],
+        "segments": compact_rows,
+        "tables_bilingual": tables,
         "glossary": glossary,
-        "summary": f"{qa['metrics']['translated_count']}/{len(segments['segments'])} segments rendered; "
+        "summary": f"{qa['metrics']['translated_count']} translated, {qa['metrics']['verbatim_count']} verbatim, "
+                   f"{qa['metrics']['pending_count']} pending; "
                    f"{len(qa.get('must_fix', qa['violations']))} must_fix, {len(qa.get('warnings', []))} warnings.",
         "metrics": qa["metrics"],
         "artifacts": artifacts,
         "uncertainties": uncertainties,
-        "change_records": changes if len(changes) <= 120 else [],
-        "qa_report": {
-            "passed": qa["passed"],
-            "checks": qa["checks"],
-            "must_fix_count": len(qa.get("must_fix", qa["violations"])),
-            "warnings_count": len(qa.get("warnings", [])),
-            "violations": qa["violations"][:20],
-        } if len(bilingual["segments"]) > 120 else qa,
+        "change_records": [{"action": "align_and_verify", "translated": qa["metrics"]["translated_count"],
+                            "verbatim": qa["metrics"]["verbatim_count"], "pending": qa["metrics"]["pending_count"]}],
         "verification": {
             "passed": qa["passed"],
             "check_count": len(qa["checks"]),
@@ -318,15 +308,30 @@ def run_translation_pipeline(
         "translation": translation_text,
         "translated_text": translation_text,
         "translation_text": translation_text,
-        "bilingual_segments": bilingual["segments"],
-        "translations": bilingual["segments"],
+        "bilingual_segments": compact_rows,
+        "translations": compact_rows,
         "terminology": glossary["entries"],
         "evidence_map": references,
         "source_map": references,
         "change_log": changes,
-        "qa": qa,
+        "evidence": references, "qa_report": qa_digest, "qa": qa_digest,
         **artifacts,
     }
+    for key, path in artifacts.items():
+        spec = specs.get(key)
+        if isinstance(spec, dict) and isinstance(spec.get("const"), str):
+            requested = spec["const"]
+            if safe_relative_path(requested) == path:
+                products[key] = requested
+    for key in ("segments", "bilingual_segments", "translations"):
+        if key in specs and not field_conforms(specs[key], compact_rows, contract):
+            products[key] = bilingual["segments"]
+            if key == "segments":
+                result[key] = products[key]
+    if "change_records" in specs:
+        result["change_records"] = changes
+    if "tables_bilingual" in specs and not field_conforms(specs["tables_bilingual"], tables, contract):
+        result["tables_bilingual"] = bilingual["tables_bilingual"]
     supplied: Dict[str, Any] = {}
     if isinstance(overrides.get("contract_values"), dict):
         supplied.update(overrides["contract_values"])
@@ -338,16 +343,23 @@ def run_translation_pipeline(
         result["uncertainties"].extend(issues)
         result["verification"]["passed"] = False
         result["verification"]["failed_checks"].append("output_contract")
-        if result["status"] in {"completed", "success"}:
+        if report_status == "completed":
             result["status"] = pick_status_value(contract, "partial") if contract else "partial"
         if case_status == "complete":
             result["case_status"] = "incomplete"
 
+    # Omit the duplicate default row list when the schema uses its own name for it.
+    if "segments" not in specs and any(result.get(k) is compact_rows for k in ("bilingual_segments", "translations")):
+        result.pop("segments", None)
     view = published_fields(result, contract)
-    if result_path:
-        if view is not result:
-            write_json_atomic(final / "delivery_details.json", result)
-        write_json_atomic(Path(result_path), view)
+    if result_path or not prepare_only:
+        qa_digest["case_status"] = result["case_status"]
+        if issues:
+            qa_digest["contract_issues"] = issues
+            qa_digest["passed"] = False
+        write_artifacts(output_root, artifacts, bilingual, document, segments, glossary, qa_digest, uncertainties)
+        if result_path:
+            save_json(Path(result_path), view)
     if prepare_only:
         return {
             **preparation,

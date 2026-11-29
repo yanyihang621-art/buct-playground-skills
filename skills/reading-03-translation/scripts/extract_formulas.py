@@ -16,7 +16,6 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from pdf_utils import (
     bbox_union,
-    clean_math_control_chars,
     decode_symbol_font_text,
     is_symbol_font,
     normalize_ligatures,
@@ -33,7 +32,6 @@ EQ_NUMBER_RE = re.compile(r"^\s*(?:\(([A-Za-z]?\d+(?:\.\d+)?[a-z]?)\)|\[(\d+(?:\
 EQ_END_NUMBER_RE = re.compile(r"(?:\s|^)(\([A-Za-z]?\d+(?:\.\d+)?[a-z]?\)|\[\d+(?:\.\d+)?\])\s*$")
 MATH_FONT_KEYWORDS = ("cmmi", "cmsy", "cmex", "cambriamath", "stix", "mtmi", "euclid", "symbol", "msam", "msbm")
 MATH_CHAR_RE = re.compile(r"[=+\-*/×÷±≤≥≠≈∞∂∇∑∏∫√α-ωΑ-Ω^{}_]")
-EN_PROSE_STOP_RE = re.compile(r"\b(?:the|and|for|with|that|this|from|which|where|when|are|was|were|have|has|can|will|into|between|because|since)\b")
 INLINE_CHEM_MATH_RE = re.compile(
     r"(?:[A-Z][a-z]?(?:_\{[^}]+\}|[0-9]+)+(?:\^\{[^}]+\})?|"
     r"[A-Za-z0-9]+(?:\^\{[^}]+\}|_\{[^}]+\})+)"
@@ -268,53 +266,40 @@ def extract_formulas(
         for page_num in sorted(blocks_by_page.keys()):
             page_blks = blocks_by_page[page_num]
 
-            def _is_meaningful_math(txt_val: str) -> bool:
-                cleaned = clean_math_control_chars(txt_val)
-                alnum_math = re.sub(r"[^A-Za-z0-9α-ωΑ-Ω=+\-×÷±≤≥≠≈∑∏∫√]", "", cleaned)
-                return len(alnum_math) >= 2
-
-            # Pass 1: pair standalone equation tag blocks e.g. "(1)" with left-adjacent math block cluster
+            # Pass 1: pair standalone equation tag blocks e.g. "(1)" with left-adjacent formula block
             for idx, blk in enumerate(page_blks):
                 if blk["block_id"] in consumed_ids:
                     continue
-                txt = clean_math_control_chars(blk.get("text", "")).strip()
+                txt = blk.get("text", "").strip()
                 m_tag = EQ_NUMBER_RE.match(txt)
                 if m_tag:
                     label = txt
                     y_mid = (blk["bbox"][1] + blk["bbox"][3]) / 2.0
-                    partners: List[Dict[str, Any]] = []
+                    best_partner: Optional[Dict[str, Any]] = None
+                    best_dist = 9999.0
                     for cand in page_blks:
                         if cand["block_id"] == blk["block_id"] or cand["block_id"] in consumed_ids:
                             continue
-                        if cand.get("role") in ("header", "footer", "table_ref", "figure_text", "reference"):
-                            continue
-                        if cand.get("column") != blk.get("column") and "full" not in (cand.get("column"), blk.get("column")):
-                            continue
-                        cand_txt = clean_math_control_chars(cand.get("text", "")).strip()
-                        if not _is_meaningful_math(cand_txt):
-                            continue
-                        if len(EN_PROSE_STOP_RE.findall(cand_txt.lower())) >= 6:
+                        if cand.get("role") in ("header", "footer", "table_ref"):
                             continue
                         cy_mid = (cand["bbox"][1] + cand["bbox"][3]) / 2.0
-                        if abs(cy_mid - y_mid) <= 22.0 and cand["bbox"][2] <= blk["bbox"][0] + 10.0:
-                            partners.append(cand)
+                        if abs(cy_mid - y_mid) <= 18.0 and cand["bbox"][2] <= blk["bbox"][0] + 10.0:
+                            dist = blk["bbox"][0] - cand["bbox"][2]
+                            if dist < best_dist:
+                                best_dist = dist
+                                best_partner = cand
 
-                    if partners:
-                        partners.sort(key=lambda c: (c["bbox"][1], c["bbox"][0]))
+                    if best_partner is not None:
                         eq_idx += 1
                         eq_id = f"eq_{eq_idx}"
-                        eq_bbox = bbox_union([p["bbox"] for p in partners] + [blk["bbox"]])
+                        eq_bbox = bbox_union([best_partner["bbox"], blk["bbox"]])
                         consumed_ids.add(blk["block_id"])
-                        for p in partners:
-                            consumed_ids.add(p["block_id"])
+                        consumed_ids.add(best_partner["block_id"])
 
-                        plain_joined = clean_math_control_chars(" ".join(p["text"].strip() for p in partners))
-                        struct_joined = clean_math_control_chars(" ".join(p["structured_text"].strip() for p in partners))
-                        all_lines_info = [ln for p in partners for ln in p.get("lines", [])]
-                        has_2d = (
-                            len({round(((ln["bbox"][1] + ln["bbox"][3]) / 2.0) / 5.0) for ln in all_lines_info}) >= 2
-                            and len(plain_joined) < 160
-                        ) or len(partners) >= 2
+                        lines_info = best_partner.get("lines", [])
+                        has_2d = len({round(ln["bbox"][1] / 4.0) for ln in lines_info}) >= 2 and (
+                            len(lines_info) >= 2 and len(best_partner.get("text", "")) < 120
+                        )
                         crop_path = None
                         if crops_dir is not None and doc is not None and page_num - 1 < doc.page_count:
                             crop_path = _crop_bbox_png(
@@ -327,12 +312,12 @@ def extract_formulas(
                                 "eq_id": eq_id,
                                 "label": label,
                                 "page": page_num,
-                                "printed_page": partners[0].get("printed_page"),
+                                "printed_page": best_partner.get("printed_page"),
                                 "bbox": eq_bbox,
-                                "section_id": partners[0].get("section_id"),
-                                "block_ids": [p["block_id"] for p in partners] + [blk["block_id"]],
-                                "plain_text": f"{plain_joined} {label}".strip(),
-                                "structured_text": f"{struct_joined} {label}".strip(),
+                                "section_id": best_partner.get("section_id"),
+                                "block_ids": [best_partner["block_id"], blk["block_id"]],
+                                "plain_text": f"{best_partner['text'].strip()} {label}".strip(),
+                                "structured_text": f"{best_partner['structured_text'].strip()} {label}".strip(),
                                 "has_complex_2d_layout": has_2d,
                                 "crop_path": crop_path,
                                 "confidence": 0.92 if not has_2d else 0.72,
@@ -340,19 +325,15 @@ def extract_formulas(
                         )
                         continue
 
-            # Pass 2: single block (or vertically adjacent math cluster) with equation + trailing "(1)" or high math density
-            for b_i, blk in enumerate(page_blks):
+            # Pass 2: single block containing equation + trailing "(1)" or high math density
+            for blk in page_blks:
                 if blk["block_id"] in consumed_ids:
                     continue
-                if blk.get("role") in ("header", "footer", "title", "table_ref", "reference", "figure_text", "heading", "authors", "affiliation"):
+                if blk.get("role") in ("header", "footer", "title", "table_ref", "reference"):
                     continue
-                stxt = clean_math_control_chars(blk.get("structured_text", "")).strip()
-                ptxt = clean_math_control_chars(blk.get("text", "")).strip()
+                stxt = blk.get("structured_text", "").strip()
+                ptxt = blk.get("text", "").strip()
                 if not ptxt or len(ptxt) > 220:
-                    continue
-                if len(re.sub(r"[^A-Za-z0-9α-ωΑ-Ω]", "", ptxt)) < 3:
-                    continue
-                if len(EN_PROSE_STOP_RE.findall(ptxt.lower())) >= 6:
                     continue
 
                 m_end = EQ_END_NUMBER_RE.search(ptxt)
@@ -365,52 +346,23 @@ def extract_formulas(
                 if m_end and (has_eq_sign or math_chars >= 2) and len(ptxt) <= 140:
                     is_display = True
                     label = m_end.group(1)
-                elif has_eq_sign and math_density >= 0.16 and len(ptxt) <= 110 and not ptxt.endswith("."):
+                elif has_eq_sign and math_density >= 0.14 and len(ptxt) <= 110 and not ptxt.endswith("."):
                     is_display = True
 
                 if is_display:
-                    cluster = [blk]
-                    consumed_ids.add(blk["block_id"])
-                    # Cluster vertically close math-only sibling blocks in same column (e.g. stacked fraction numerator/denominator)
-                    cur_bot = blk["bbox"][3]
-                    for nxt in page_blks[b_i + 1:]:
-                        if nxt["block_id"] in consumed_ids or nxt.get("column") != blk.get("column"):
-                            continue
-                        if nxt.get("role") in ("header", "footer", "title", "table_ref", "reference", "figure_text", "heading"):
-                            break
-                        gap = nxt["bbox"][1] - cur_bot
-                        if gap > 10.0:
-                            break
-                        n_ptxt = clean_math_control_chars(nxt.get("text", "")).strip()
-                        n_stxt = clean_math_control_chars(nxt.get("structured_text", "")).strip()
-                        if not n_ptxt or len(n_ptxt) > 100 or len(EN_PROSE_STOP_RE.findall(n_ptxt.lower())) >= 4:
-                            break
-                        if gap >= -4.0 and (any(_is_math_font(f) for f in nxt.get("fonts", [])) or len(MATH_CHAR_RE.findall(n_stxt)) >= 1):
-                            cluster.append(nxt)
-                            consumed_ids.add(nxt["block_id"])
-                            cur_bot = max(cur_bot, nxt["bbox"][3])
-                            if not label:
-                                m_nxt = EQ_END_NUMBER_RE.search(n_ptxt)
-                                if m_nxt:
-                                    label = m_nxt.group(1)
-                        else:
-                            break
-
                     eq_idx += 1
                     eq_id = f"eq_{eq_idx}"
-                    eq_bbox = bbox_union([c["bbox"] for c in cluster])
-                    plain_joined = clean_math_control_chars(" ".join(c.get("text", "").strip() for c in cluster))
-                    struct_joined = clean_math_control_chars(" ".join(c.get("structured_text", "").strip() for c in cluster))
-                    lines_info = [ln for c in cluster for ln in c.get("lines", [])]
+                    consumed_ids.add(blk["block_id"])
+                    lines_info = blk.get("lines", [])
                     distinct_y_bands = len({round(((ln["bbox"][1] + ln["bbox"][3]) / 2.0) / 6.0) for ln in lines_info})
-                    has_2d = len(cluster) >= 2 or (
-                        distinct_y_bands >= 2 and any(_is_math_font(sp_font) for c in cluster for sp_font in c.get("fonts", []))
+                    has_2d = distinct_y_bands >= 2 and any(
+                        _is_math_font(sp_font) for sp_font in blk.get("fonts", [])
                     )
                     crop_path = None
                     if crops_dir is not None and doc is not None and page_num - 1 < doc.page_count:
                         crop_path = _crop_bbox_png(
                             doc[page_num - 1],
-                            eq_bbox,
+                            blk["bbox"],
                             crops_dir / f"{eq_id}_p{page_num}.png",
                         )
                     display_equations.append(
@@ -419,11 +371,11 @@ def extract_formulas(
                             "label": label,
                             "page": page_num,
                             "printed_page": blk.get("printed_page"),
-                            "bbox": eq_bbox,
+                            "bbox": blk["bbox"],
                             "section_id": blk.get("section_id"),
-                            "block_ids": [c["block_id"] for c in cluster],
-                            "plain_text": plain_joined,
-                            "structured_text": struct_joined,
+                            "block_ids": [blk["block_id"]],
+                            "plain_text": ptxt,
+                            "structured_text": stxt,
                             "has_complex_2d_layout": has_2d,
                             "crop_path": crop_path,
                             "confidence": 0.90 if not has_2d else 0.72,

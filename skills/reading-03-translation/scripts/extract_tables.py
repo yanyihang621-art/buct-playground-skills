@@ -39,6 +39,8 @@ TABLE_CAPTION_RE = re.compile(
 )
 CONTINUED_RE = re.compile(r"\b(cont(?:inued)?\.?)\b|续表", flags=re.IGNORECASE)
 TABLE_NOTE_RE = re.compile(r"^\s*(?:Notes?:|注[:：]|[*†‡§]\s*[A-Za-z\u4e00-\u9fff]|[a-d]\s+[A-Za-z])", flags=re.IGNORECASE)
+
+
 FIGURE_LABEL_RE = re.compile(r"^\s*(?:fig(?:ure)?\.?|图)\s*[A-Za-z]?\d+(?:\.\d+)*\s*[:.：．]", re.I)
 
 
@@ -642,23 +644,6 @@ def _detect_three_line_tables_fitz(page: Any, page_num: int) -> List[Dict[str, A
     return results
 
 
-def _lattice_grid(tab: Any, page_num: int) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
-    grid: List[List[str]] = []
-    specs: List[Dict[str, Any]] = []
-    rows = tab.rows
-    for raw_index, raw_row in enumerate(tab.extract() or []):
-        values = [_clean_cell_text(value) for value in raw_row]
-        if not any(values):
-            continue
-        boxes = rows[raw_index].cells if raw_index < len(rows) else []
-        for col, value in enumerate(values):
-            box = boxes[col] if col < len(boxes) else None
-            specs.append({"row": len(grid), "col": col, "text": value, "page": page_num,
-                          "bbox": round_bbox(box or tab.bbox)})
-        grid.append(values)
-    return grid, specs
-
-
 def _extract_fitz_tables(page: Any, page_num: int) -> List[Dict[str, Any]]:
     if not hasattr(page, "find_tables"):
         return []
@@ -667,7 +652,8 @@ def _extract_fitz_tables(page: Any, page_num: int) -> List[Dict[str, Any]]:
         with contextlib.redirect_stdout(io.StringIO()):
             finder = page.find_tables()
         for tab in getattr(finder, "tables", []):
-            grid, specs = _lattice_grid(tab, page_num)
+            raw_grid = tab.extract() or []
+            grid = [[_clean_cell_text(c) for c in row] for row in raw_grid if any(_clean_cell_text(c) for c in row)]
             score = _score_table_grid(grid)
             if score < 0.35:
                 continue
@@ -680,7 +666,7 @@ def _extract_fitz_tables(page: Any, page_num: int) -> List[Dict[str, Any]]:
                     "page": page_num,
                     "bbox": tb,
                     "grid": grid,
-                    "cell_specs": specs,
+                    "cell_specs": None,
                     "header_row_count": 1,
                     "col_centers": col_centers,
                     "extraction_method": "pymupdf_find_tables",
@@ -699,7 +685,8 @@ def _extract_pdfplumber_tables(plumber_page: Any, page_num: int) -> List[Dict[st
             table_settings={"vertical_strategy": "lines", "horizontal_strategy": "lines"}
         )
         for tab in tables:
-            grid, specs = _lattice_grid(tab, page_num)
+            raw_grid = tab.extract() or []
+            grid = [[_clean_cell_text(c) for c in row] for row in raw_grid if any(_clean_cell_text(c) for c in row)]
             score = _score_table_grid(grid)
             if score < 0.35:
                 continue
@@ -712,7 +699,7 @@ def _extract_pdfplumber_tables(plumber_page: Any, page_num: int) -> List[Dict[st
                     "page": page_num,
                     "bbox": tb,
                     "grid": grid,
-                    "cell_specs": specs,
+                    "cell_specs": None,
                     "header_row_count": 1,
                     "col_centers": col_centers,
                     "extraction_method": "pdfplumber_lattice",
@@ -842,47 +829,38 @@ def _captioned_vector_regions(page, blocks):
 
 
 def _can_merge_cross_page(
-    prev_tab: Dict[str, Any], cur_tab: Dict[str, Any], cur_page_h: float, prev_page_h: Optional[float] = None
+    prev_tab: Dict[str, Any], cur_tab: Dict[str, Any], cur_page_h: float
 ) -> bool:
-    last_page = prev_tab["pages"][-1]
-    if cur_tab["page"] != last_page + 1:
+    if cur_tab["page"] != prev_tab["pages"][-1] + 1:
         return False
 
     cur_cap = cur_tab.get("caption") or ""
     prev_num = prev_tab.get("table_num")
     cur_num = cur_tab.get("table_num")
-    if cur_num and (not prev_num or cur_num.casefold() != prev_num.casefold()):
-        return False
-    if not prev_tab.get("grid") or not cur_tab.get("grid"):
-        return False
-    columns = len(prev_tab["grid"][0])
-    if columns < 2 or len(cur_tab["grid"][0]) != columns:
-        return False
-    if cur_num and CONTINUED_RE.search(cur_cap):
-        return True
 
-    # Without a numbered continuation, require a repeated schema across the
-    # page break. Physical column centres alone recur across unrelated tables.
-    last_box = prev_tab.get("bboxes_by_page", {}).get(str(last_page), prev_tab["bbox"])
-    if last_box[3] < 0.70 * (prev_page_h or cur_page_h) or cur_tab["bbox"][1] > 0.30 * cur_page_h:
-        return False
-    old_centres = prev_tab.get("col_centers", [])
-    new_centres = cur_tab.get("col_centers", [])
-    if len(old_centres) == len(new_centres) == columns:
-        # Mirrored margins can translate the entire table; relative column
-        # spacing should still agree when a repeated header has no table ID.
-        for old, new in zip(old_centres, new_centres):
-            if abs((old - old_centres[0]) - (new - new_centres[0])) > 24:
-                return False
-    header_count = prev_tab.get("header_row_count", 1)
-    if header_count < 1 or len(cur_tab["grid"]) <= header_count:
-        return False
-    def headers(grid: List[List[str]]) -> List[List[str]]:
-        # Unit case is significant (mW and MW) and must survive normalization.
-        return [[" ".join(cell.split()) for cell in row] for row in grid[:header_count]]
+    # Explicit continued caption match
+    if cur_cap and CONTINUED_RE.search(cur_cap):
+        if prev_num and cur_num and prev_num.lower() == cur_num.lower():
+            return True
+        if cur_num is None:
+            return True
 
-    old_headers = headers(prev_tab["grid"])
-    return any(any(row) for row in old_headers) and old_headers == headers(cur_tab["grid"])
+    # Implicit continuation near top of next page without a different Table M caption
+    if cur_tab["bbox"][1] <= cur_page_h * 0.30 and (cur_num is None or cur_num == prev_num):
+        prev_cols = len(prev_tab["grid"][0]) if prev_tab.get("grid") else 0
+        cur_cols = len(cur_tab["grid"][0]) if cur_tab.get("grid") else 0
+        if prev_cols == cur_cols and prev_cols >= 2:
+            # Either column x-centers align or first row repeats previous header
+            prev_header = [c.lower() for c in prev_tab["grid"][0]]
+            cur_first = [c.lower() for c in cur_tab["grid"][0]]
+            if prev_header == cur_first:
+                return True
+            pc = prev_tab.get("col_centers", [])
+            cc = cur_tab.get("col_centers", [])
+            if len(pc) == len(cc) and all(abs(a - b) <= 24.0 for a, b in zip(pc, cc)):
+                return True
+
+    return False
 
 
 def _merge_tables_cross_page(prev_tab: Dict[str, Any], cur_tab: Dict[str, Any]) -> None:
@@ -897,13 +875,13 @@ def _merge_tables_cross_page(prev_tab: Dict[str, Any], cur_tab: Dict[str, Any]) 
     if len(cur_grid) > h_count:
         matches = True
         for r in range(h_count):
-            if [c.strip() for c in cur_grid[r]] != [c.strip() for c in prev_grid[r]]:
+            if [c.strip().lower() for c in cur_grid[r]] != [c.strip().lower() for c in prev_grid[r]]:
                 matches = False
                 break
         if matches:
             skip_rows = h_count
     if skip_rows == 0 and len(cur_grid) > 1:
-        if [c.strip() for c in cur_grid[0]] == [c.strip() for c in prev_grid[0]]:
+        if [c.strip().lower() for c in cur_grid[0]] == [c.strip().lower() for c in prev_grid[0]]:
             skip_rows = 1
 
     base_row_offset = len(prev_grid)
@@ -939,47 +917,6 @@ def _merge_tables_cross_page(prev_tab: Dict[str, Any], cur_tab: Dict[str, Any]) 
                 )
 
 
-def _sort_page_tables_reading_order(
-    page_tabs: List[Dict[str, Any]], page_w: float
-) -> List[Dict[str, Any]]:
-    """Order tables on a single page in two-column XY-cut reading order."""
-    if len(page_tabs) <= 1:
-        return page_tabs
-    mid_x = page_w * 0.5
-    spanning: List[Dict[str, Any]] = []
-    in_cols: List[Dict[str, Any]] = []
-    for t in page_tabs:
-        bx0, _, bx1, _ = t["bbox"]
-        if bx0 < mid_x - 20.0 and bx1 > mid_x + 20.0:
-            spanning.append(t)
-        else:
-            in_cols.append(t)
-    if not in_cols:
-        return sorted(page_tabs, key=lambda t: (t["bbox"][1], t["bbox"][0]))
-
-    spanning.sort(key=lambda t: (t["bbox"][1], t["bbox"][0]))
-    ordered: List[Dict[str, Any]] = []
-    prev_y = -1e6
-
-    def _emit_band(band: List[Dict[str, Any]]) -> None:
-        left = sorted([t for t in band if (t["bbox"][0] + t["bbox"][2]) / 2.0 <= mid_x], key=lambda t: (t["bbox"][1], t["bbox"][0]))
-        right = sorted([t for t in band if (t["bbox"][0] + t["bbox"][2]) / 2.0 > mid_x], key=lambda t: (t["bbox"][1], t["bbox"][0]))
-        ordered.extend(left)
-        ordered.extend(right)
-
-    for sp in spanning:
-        sp_mid_y = (sp["bbox"][1] + sp["bbox"][3]) / 2.0
-        band = [t for t in in_cols if prev_y <= ((t["bbox"][1] + t["bbox"][3]) / 2.0) < sp_mid_y]
-        if band:
-            _emit_band(band)
-        ordered.append(sp)
-        prev_y = sp_mid_y
-    tail = [t for t in in_cols if ((t["bbox"][1] + t["bbox"][3]) / 2.0) >= prev_y]
-    if tail:
-        _emit_band(tail)
-    return ordered
-
-
 def extract_tables(
     pdf_path: str | Path,
     diagnostics: Dict[str, Any],
@@ -1007,11 +944,9 @@ def extract_tables(
         for idx in range(limit):
             page_num = idx + 1
             page = doc[idx]
-            page_w = float(page.rect.width)
             page_heights[page_num] = float(page.rect.height)
             page_blocks = _extract_page_text_blocks(page)
             page_blocks_cache[page_num] = page_blocks
-            page_tabs_this_page: List[Dict[str, Any]] = []
 
             cands: List[Dict[str, Any]] = []
             cands.extend(_detect_three_line_tables_fitz(page, page_num))
@@ -1026,10 +961,9 @@ def extract_tables(
 
             for tab in deduped:
                 label, tnum, cap, notes, cap_bbox = _bind_caption_and_notes(
-                    tab["bbox"], [b for b in page_blocks if tuple(b["bbox"]) not in matched_caption_bboxes],
-                    all_bboxes,
+                    tab["bbox"], [b for b in page_blocks if tuple(b["bbox"]) not in matched_caption_bboxes], all_bboxes
                 )
-                if not cap and any(bbox_overlap_ratio(tab["bbox"], rect) >= 0.95 for rect in figure_regions):
+                if not cap and any(bbox_overlap_ratio(tab["bbox"], region) >= 0.95 for region in figure_regions):
                     continue
                 if cap_bbox:
                     matched_caption_bboxes.add(tuple(cap_bbox))
@@ -1058,7 +992,7 @@ def extract_tables(
                                 }
                             )
                     tab["cell_specs"] = specs
-                page_tabs_this_page.append(tab)
+                per_page_tables.append(tab)
 
             # Detect image-based tables: Table caption near raster image not matched to vector table
             img_infos = []
@@ -1100,7 +1034,7 @@ def extract_tables(
                             pix = page.get_pixmap(dpi=300, clip=fitz.Rect(*matched_img_bbox))
                             if crops_dir is not None:
                                 crops_dir.mkdir(parents=True, exist_ok=True)
-                                crop_file = crops_dir / f"image_table_p{page_num}_n{len(per_page_tables) + len(page_tabs_this_page) + 1}.png"
+                                crop_file = crops_dir / f"image_table_p{page_num}_n{len(per_page_tables) + 1}.png"
                                 pix.save(str(crop_file))
                                 crop_path = str(crop_file)
                             else:
@@ -1109,7 +1043,7 @@ def extract_tables(
                                 pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                                 ocr_res = ocr_fn(pil_img, page_num, matched_img_bbox, crop_file)
 
-                        page_tabs_this_page.append(
+                        per_page_tables.append(
                             {
                                 "page": page_num,
                                 "pages": [page_num],
@@ -1134,8 +1068,6 @@ def extract_tables(
                             }
                         )
 
-            per_page_tables.extend(_sort_page_tables_reading_order(page_tabs_this_page, page_w))
-
         # Merge cross-page tables
         merged_tables: List[Dict[str, Any]] = []
         for tab in per_page_tables:
@@ -1143,9 +1075,7 @@ def extract_tables(
                 not tab.get("is_image_table")
                 and merged_tables
                 and not merged_tables[-1].get("is_image_table")
-                and _can_merge_cross_page(
-                    merged_tables[-1], tab, page_heights[tab["page"]], page_heights[merged_tables[-1]["pages"][-1]]
-                )
+                and _can_merge_cross_page(merged_tables[-1], tab, page_heights.get(tab["page"], 792.0))
             ):
                 _merge_tables_cross_page(merged_tables[-1], tab)
             else:

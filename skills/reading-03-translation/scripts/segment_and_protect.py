@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import sys
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -15,6 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from pdf_utils import write_json_atomic
+from translation_scope import read_task_text, select_scope
 
 DISPLAY_EQ_RE = re.compile(r"\$\$[^$]+\$\$")
 INLINE_EQ_RE = re.compile(r"\$[^$\n]+\$")
@@ -160,44 +162,22 @@ def _is_auto_verbatim(role: str, masked_text: str, source_text: str) -> bool:
     return False
 
 
-def _merge_broken_english(parts: List[str]) -> str:
-    merged = ""
-    for p in parts:
-        chunk = p.strip()
-        if not chunk:
-            continue
-        if not merged:
-            merged = chunk
-        elif merged.endswith("-") and chunk[0].islower():
-            merged = merged[:-1] + chunk
-        else:
-            merged = f"{merged} {chunk}"
-    return merged
-
-
 def _split_long_paragraph(text: str, max_chars: int = 1400) -> List[str]:
     if len(text) <= max_chars:
         return [text]
-    sents = [text[a:b] for a, b in sentence_spans(text)]
-    if len(sents) <= 1:
-        return [text]
+    spans = sentence_spans(text)
     chunks: List[str] = []
-    cur: List[str] = []
-    cur_len = 0
-    for s in sents:
-        if cur and cur_len + len(s) + 1 > max_chars:
-            chunks.append(" ".join(cur))
-            cur = [s]
-            cur_len = len(s)
-        else:
-            cur.append(s)
-            cur_len += len(s) + 1
-    if cur:
-        chunks.append(" ".join(cur))
+    start = 0
+    for i, (a,b) in enumerate(spans):
+        if i and b-start > max_chars:
+            chunks.append(text[start:spans[i-1][1]])
+            start = a
+    if spans:
+        chunks.append(text[start:spans[-1][1]])
     return chunks
 
 
-def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[str, Any]:
+def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400, locked_terms=None) -> Dict[str, Any]:
     """Convert document.json blocks & tables into ordered 1-to-1 translation segments."""
     doc_status = doc_data.get("status", "completed")
     source_file = doc_data.get("source_file", "")
@@ -220,6 +200,8 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[st
     consumed_continuations: set[str] = set()
     segments: List[Dict[str, Any]] = []
     seg_counter = 0
+    terms = [re.escape(term) for term, target in (locked_terms or {}).items() if term != target]
+    locked = re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(terms) + r")(?![A-Za-z0-9])", re.I) if terms else None
 
     for blk in blocks:
         bid = str(blk.get("block_id", ""))
@@ -235,14 +217,29 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[st
         while cur_blk.get("continued_by"):
             nxt_id = cur_blk["continued_by"]
             nxt = by_id.get(nxt_id)
-            if not nxt or nxt_id == bid or nxt_id in consumed_continuations:
+            if (not nxt or nxt_id == bid or nxt_id in consumed_continuations
+                    or nxt.get("section_path", []) != blk.get("section_path", [])
+                    or nxt.get("role","body") != role):
                 break
             source_blocks.append(nxt)
             consumed_continuations.add(nxt_id)
             text_parts.append(str(nxt.get("structured_text") or nxt.get("text") or ""))
             cur_blk = nxt
 
-        full_text = _merge_broken_english(text_parts).strip()
+        full_text = ""
+        source_ranges = []
+        for src, component in zip(source_blocks, text_parts):
+            component = component.strip()
+            if not component:
+                continue
+            if full_text.endswith("-") and component[0].islower():
+                full_text = full_text[:-1]
+                source_ranges[-1][1] -= 1
+            elif full_text:
+                full_text += " "
+            start = len(full_text)
+            full_text += component
+            source_ranges.append([start, len(full_text), src])
         if not full_text:
             continue
 
@@ -251,7 +248,14 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[st
         else:
             sub_chunks = [full_text]
 
+        cursor = 0
         for sub_idx, chunk in enumerate(sub_chunks, start=1):
+            start = full_text.index(chunk, cursor)
+            cursor = start + len(chunk)
+            pieces = [{"block_id": b.get("block_id"), "page": b.get("page"), "bbox": b.get("bbox"),
+                       "source_locator": b.get("source_locator", {}),
+                       "segment_char_span": [max(left,start)-start, min(right,cursor)-start]}
+                      for left,right,b in source_ranges if right > start and left < cursor]
             seg_counter += 1
             suffix = f"_s{sub_idx}" if len(sub_chunks) > 1 else ""
             seg_id = f"seg_{seg_counter:04d}_{bid}{suffix}"
@@ -261,14 +265,11 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[st
                 {
                     "segment_id": seg_id,
                     "block_id": bid,
-                    "page": int(blk.get("page") or 1),
-                    "bbox": blk.get("bbox"),
-                    "source_blocks": [
-                        {"block_id": b.get("block_id"), "page": b.get("page"), "bbox": b.get("bbox"),
-                         "source_locator": b.get("source_locator", {})}
-                        for b in source_blocks
-                    ],
-                    "source_locator": blk.get("source_locator", {}),
+                    "page": int(pieces[0].get("page") or 1),
+                    "bbox": pieces[0].get("bbox"),
+                    "source_blocks": pieces,
+                    "source_locator": pieces[0]["source_locator"],
+                    "source_spans": [p["source_locator"] for p in pieces if p["source_locator"]],
                     "role": role,
                     "section_path": blk.get("section_path", []),
                     "reading_order": seg_counter,
@@ -276,39 +277,60 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[st
                     "masked_text": masked,
                     "protected_tokens": tokens,
                     "must_preserve": must_preserve,
-                    "auto_verbatim": _is_auto_verbatim(role, masked, chunk),
+                    "auto_verbatim": _is_auto_verbatim(role, masked, chunk)
+                        and (role in VERBATIM_ROLES or not locked or not locked.search(chunk)),
                 }
             )
 
     tables_out: List[Dict[str, Any]] = []
 
-    def table_segment(text: str, role: str, table: Dict[str, Any], index: int, cell=None) -> str:
+    def table_segment(text: str, role: str, table: Dict[str, Any], index: int, cell=None, table_context=None) -> str:
         tid = table["table_id"]
         pages = table.get("pages") or [1]
         if role == "table_caption":
             for segment in segments:
                 same_source = segment.get("source_locator", {}).get("source") == table.get("source_locator", {}).get("source")
-                if same_source and segment.get("page") in pages and segment["source_text"] == text:
+                if not same_source or segment.get("page") not in pages:
+                    continue
+                # A caption read in layout order can differ from its table copy
+                # only by line-break hyphens or math markup. Reuse its true bbox.
+                label = table.get("label") or ""
+                source = segment["source_text"]
+                same_caption = (label and re.match(re.escape(label) + r"\s*[.:：]", source, re.I)
+                                and SequenceMatcher(None, source, text, autojunk=False).ratio() > 0.9)
+                if source == text or same_caption:
+                    segment.update(role="table_caption", table_id=tid, table_context={"label":label})
                     return segment["segment_id"]
         sid = f"{tid}_{role}_{index}" if cell is None else f"{tid}_r{cell['row']}_c{cell['column']}"
         masked, tokens = mask_protected_tokens(text)
         locator = {**table.get("source_locator", {}), "table_id": tid, "field": role, "index": index}
         if cell:
             locator.update(cell)
+        header_spans = []
+        if role == "table_column" and locator.get("pdf_page"):
+            for header in table.get("cells", []):
+                if (header["row"] < table.get("header_row_count", 1) and header.get("text")
+                        and header["col"] <= index-1 < header["col"] + header.get("colspan",1)):
+                    header_spans.append({**locator, "pdf_page":header["page"], "bbox":header["bbox"],
+                                         "row":header["row"]+1, "column":header["col"]+1})
+            if header_spans:
+                locator = header_spans[-1]
         segments.append({
             "segment_id": sid,
             "block_id": tid,
             "page": locator.get("pdf_page") or pages[0],
             "table_id": tid,
+            "table_context": table_context or {"label":table.get("label")},
             "role": role,
             "source_locator": locator,
+            "source_spans": header_spans or [locator],
             "section_path": table.get("section_path", []),
             "reading_order": len(segments) + 1,
             "source_text": text,
             "masked_text": masked,
             "protected_tokens": tokens,
             "must_preserve": extract_must_preserve(text),
-            "auto_verbatim": _is_auto_verbatim(role, masked, text),
+            "auto_verbatim": _is_auto_verbatim(role, masked, text) and (not locked or not locked.search(text)),
         })
         return sid
 
@@ -329,14 +351,17 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[st
             row_ids = []
             for ci, value in enumerate(values):
                 text = str(value).strip() if value is not None else ""
-                if not text or not is_translatable_table_cell(text):
+                if not text or not (is_translatable_table_cell(text) or locked and locked.search(text)):
                     row_ids.append(None)
                     continue
                 cell = {"row": header_count + ri + 1, "column": ci + 1}
                 meta = metadata.get((header_count + ri, ci), {})
                 if meta.get("page") and tab.get("source_locator", {}).get("pdf_page"):
                     cell.update(pdf_page=meta["page"], bbox=meta.get("bbox"))
-                row_ids.append(table_segment(text, "table_cell", tab, ci + 1, cell))
+                headers = tab.get("col_paths", [])
+                context = {"label":tab.get("label"), "row_label":str(values[0] or ""),
+                           "column_label":headers[ci] if ci < len(headers) else None}
+                row_ids.append(table_segment(text, "table_cell", tab, ci + 1, cell, context))
             grid_ids.append(row_ids)
         ids["rows"] = grid_ids
         tables_out.append(
@@ -344,6 +369,7 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[st
                 "table_id": tab.get("table_id"),
                 "translation_ids": ids,
                 "label": tab.get("label"),
+                "label_is_printed": bool(tab.get("caption")) if tab.get("source_locator",{}).get("pdf_page") else True,
                 "caption": tab.get("caption"),
                 "notes": tab.get("notes", []),
                 "pages": tab.get("pages", [1]),
@@ -374,94 +400,6 @@ def segment_document(doc_data: Dict[str, Any], max_chars: int = 1400) -> Dict[st
         "segments": segments,
         "tables_to_translate": tables_out,
         "uncertainties": uncertainties,
-    }
-
-
-def select_scope(segments: Dict[str, Any], case: Dict[str, Any]) -> Dict[str, Any]:
-    """Apply a case-requested passage range after attaching the original source locators."""
-    scope = case.get("translation_scope")
-    if not isinstance(scope, dict):
-        return segments
-    fields = ("segment_ids", "block_ids", "paragraph_ids", "pages", "sections")
-
-    def as_set(value):
-        items = value if isinstance(value, list) else [value]
-        return {str(x).strip().casefold() for x in items if x is not None and str(x).strip()}
-
-    requested = {key: as_set(scope[key]) for key in fields if scope.get(key)}
-    bounds = scope.get("page_range")
-    if not requested and bounds is None:
-        return segments
-    issues = list(segments.get("uncertainties", []))
-    page_range = None
-    if bounds is not None:
-        try:
-            start, end = bounds
-            start, end = int(start), int(end)
-            if not isinstance(bounds, (list, tuple)) or start < 1 or start > end:
-                raise ValueError
-            page_range = (start, end)
-        except (TypeError, ValueError):
-            issues.append({"code": "invalid_page_range", "detail": "Expected [first_pdf_page, last_pdf_page]."})
-            page_range = (1, 0)
-
-    found = {key: set() for key in requested}
-    selected = []
-    for seg in segments["segments"]:
-        locs = seg.get("source_spans") or [seg.get("source_locator") or {}]
-        blocks = {b["block_id"] for b in seg.get("source_blocks", []) if b.get("block_id")}
-        blocks.add(seg["block_id"])
-        pages = {int(loc["pdf_page"]) for loc in locs if loc.get("pdf_page") is not None}
-        if page_range and not any(page_range[0] <= p <= page_range[1] for p in pages):
-            continue
-        sec_vals = list(seg.get("section_path", []))
-        if seg.get("role") == "abstract" and "abstract" not in [s.casefold() for s in sec_vals]:
-            sec_vals.append("Abstract")
-        attributes = {
-            "segment_ids": [seg["segment_id"]], "block_ids": blocks,
-            "paragraph_ids": [v for loc in locs for v in (loc.get("paragraph_id"), loc.get("docx_paragraph"))],
-            "pages": pages, "sections": sec_vals,
-        }
-        matches = {}
-        for key in requested:
-            if key == "sections":
-                sec_lower = [str(x).strip().casefold() for x in attributes["sections"] if x]
-                hit_req = {r for r in requested["sections"] if any(r == s or r in s for s in sec_lower)}
-                matches[key] = hit_req
-            else:
-                matches[key] = requested[key] & as_set(list(attributes[key]))
-        if all(matches.values()):
-            selected.append(seg)
-            for key in matches:
-                found[key].update(matches[key])
-
-    for key in requested:
-        missing = sorted(requested[key] - found[key])
-        if missing:
-            issues.append({"code": "scope_item_not_found", "field": key, "requested": missing})
-    if not selected:
-        issues.append({"code": "scope_empty", "detail": "No segment matched the passage specified in the case."})
-    ids = {seg["segment_id"] for seg in selected}
-    tables = []
-    for table in segments.get("tables_to_translate", []):
-        tx = table.get("translation_ids", {})
-        members = [tx.get("caption"), *tx.get("columns", []), *tx.get("notes", []),
-                   *(sid for row in tx.get("rows", []) for sid in row if sid)]
-        if any(sid in ids for sid in members):
-            tables.append(table)
-    doc_status = segments["doc_status"]
-    if len(issues) > len(segments.get("uncertainties", [])) and doc_status != "refused":
-        doc_status = "partial"
-    translatable_count = sum(1 for s in selected if not s.get("auto_verbatim"))
-    return {
-        **segments,
-        "doc_status": doc_status,
-        "segments": selected,
-        "segment_count": len(selected),
-        "translatable_count": translatable_count,
-        "tables_to_translate": tables,
-        "translation_scope": scope,
-        "uncertainties": issues,
     }
 
 

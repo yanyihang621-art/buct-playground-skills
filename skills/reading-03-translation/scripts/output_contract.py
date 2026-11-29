@@ -193,7 +193,7 @@ def pick_status_value(contract: Any, intent: str) -> str:
     """Pick a status string matching contract enum for success|partial|unable."""
     prefs = {
         "success": ("success", "completed", "complete", "ok", "done", "ready"),
-        "partial": ("partial", "partially_completed", "partial_success", "incomplete"),
+        "partial": ("partial", "partially_completed", "partial_success", "incomplete", "unable", "failed"),
         "unable": ("unable", "refused", "unverifiable", "failed", "error", "partial", "partially_completed"),
     }.get(intent, ("partial",))
     specs = contract_specs(contract)
@@ -204,7 +204,8 @@ def pick_status_value(contract: Any, intent: str) -> str:
         for cand in prefs:
             if cand in lower_map:
                 return str(lower_map[cand])
-        return str(enum_vals[0])
+        # An enum without a truthful choice must surface as a schema issue.
+        return prefs[0]
     return prefs[0]
 
 

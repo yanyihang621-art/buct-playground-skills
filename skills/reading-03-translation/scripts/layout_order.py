@@ -15,15 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from extract_formulas import reconstruct_line_scripts
-from pdf_utils import (
-    bbox_overlap_ratio,
-    bbox_union,
-    clean_math_control_chars,
-    collect_hyphen_vocab,
-    dehyphenate_lines,
-    round_bbox,
-    write_json_atomic,
-)
+from pdf_utils import bbox_overlap_ratio, bbox_union, dehyphenate_lines, round_bbox, write_json_atomic
 
 try:
     import fitz  # type: ignore
@@ -31,12 +23,8 @@ except ImportError:
     fitz = None
 
 ARXIV_SIDE_RE = re.compile(r"arxiv:\s*\d{4}\.\d{4,5}", flags=re.IGNORECASE)
-PUBLISHER_FOOTER_RE = re.compile(
-    r"(?:proceedings\s+of\b|association\s+for\s+computational\s+linguistics|"
-    r"copyright\s*[©(]|©\s*\d{4}|published\s+as\s+a\s+conference\s+paper|"
-    r"preprint\.|under\s+review\b|doi\s*:\s*10\.|issn\s+\d|all\s+rights\s+reserved)",
-    flags=re.IGNORECASE,
-)
+IMPRINT_RE = re.compile(r"^(?:proceedings\s+of\b|©\s*\d{4}|copyright\s+[©(]?\d{4}|"
+                        r"published\s+(?:by|as\s+a\s+conference\s+paper)\b)", re.I)
 FOOTNOTE_START_RE = re.compile(r"^(?:[*†‡§]|(?:\d{1,2}|[a-d])\s+[A-Z\u4e00-\u9fff]|Note\b)", flags=re.UNICODE)
 PAGE_NUM_ONLY_RE = re.compile(r"^[-–—\s]*(?:\d{1,4}|[ivxlc]{1,7}|Page\s+\d+(?:\s+of\s+\d+)?|第\s*\d+\s*页)[-–—\s]*$", re.IGNORECASE)
 SENTENCE_END_RE = re.compile(r"[.!?。！？:：]$")
@@ -187,10 +175,7 @@ def _merge_visual_lines(lines_data: List[Dict[str, Any]], body_font_size: float)
 
 
 def _extract_raw_blocks_fitz(
-    page: Any,
-    page_num: int,
-    body_font_size: float,
-    hyphen_vocab: Optional[Tuple[set[str], set[str]]] = None,
+    page: Any, page_num: int, body_font_size: float
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
     pdict = page.get_text("dict")
     raw_blocks: List[Dict[str, Any]] = []
@@ -220,8 +205,6 @@ def _extract_raw_blocks_fitz(
             r_txt, p_txt, s_txt, script_ann, ln_changes = reconstruct_line_scripts(
                 spans, page_body_size=body_font_size
             )
-            p_txt = clean_math_control_chars(p_txt)
-            s_txt = clean_math_control_chars(s_txt)
             if ln_changes:
                 for ch in ln_changes:
                     ch["page"] = page_num
@@ -241,22 +224,6 @@ def _extract_raw_blocks_fitz(
                     "scripts": script_ann,
                 }
             )
-            # Widely separated byline runs are lost when PDF text lines are joined.
-            # Keep this geometry on the title page so metadata can distinguish names.
-            if page_num == 1:
-                runs = []
-                for span in sorted(spans, key=lambda item: item["bbox"][0]):
-                    text = clean_math_control_chars(span.get("text", "")).strip()
-                    if not text:
-                        continue
-                    box = span["bbox"]
-                    if not runs or box[0] - runs[-1]["bbox"][2] >= body_font_size:
-                        runs.append({"text": text, "bbox": list(box)})
-                    else:
-                        runs[-1]["text"] += (" " if box[0] - runs[-1]["bbox"][2] > 1.5 else "") + text
-                        runs[-1]["bbox"] = bbox_union([runs[-1]["bbox"], box])
-                if len(runs) > 1:
-                    line_summaries[-1]["spaced_runs"] = runs
             for sp in spans:
                 st = sp.get("text", "").strip()
                 if not st:
@@ -273,8 +240,8 @@ def _extract_raw_blocks_fitz(
         if not plain_lines:
             continue
 
-        joined_plain, dehy_changes = dehyphenate_lines(plain_lines, hyphen_vocab=hyphen_vocab)
-        joined_struct, _ = dehyphenate_lines(struct_lines, hyphen_vocab=hyphen_vocab)
+        joined_plain, dehy_changes = dehyphenate_lines(plain_lines)
+        joined_struct, _ = dehyphenate_lines(struct_lines)
         for ch in dehy_changes:
             ch["page"] = page_num
         changes.extend(dehy_changes)
@@ -334,9 +301,6 @@ def extract_ordered_blocks(
         page_dims: Dict[int, Tuple[float, float]] = {}
         all_changes: List[Dict[str, str]] = []
 
-        raw_page_texts = [doc[idx].get_text("text") or "" for idx in range(limit)]
-        hyphen_vocab = collect_hyphen_vocab(raw_page_texts)
-
         for idx in range(limit):
             page_num = idx + 1
             page = doc[idx]
@@ -375,19 +339,14 @@ def extract_ordered_blocks(
                     )
                 per_page_raw[page_num] = ocr_blks
             else:
-                blks, chgs = _extract_raw_blocks_fitz(page, page_num, body_font_size, hyphen_vocab=hyphen_vocab)
+                blks, chgs = _extract_raw_blocks_fitz(page, page_num, body_font_size)
                 per_page_raw[page_num] = blks
                 all_changes.extend(chgs)
 
-        # Protect Page 1's largest-font horizontal block (Paper Title) from header filtering
+        # Protect Page 1's largest-font block (Paper Title) from header filtering
         p1_title_bbox = None
         if 1 in per_page_raw and per_page_raw[1]:
-            p1_top = [
-                b for b in per_page_raw[1]
-                if b["bbox"][1] < page_dims[1][1] * 0.45
-                and (b["bbox"][3] - b["bbox"][1]) <= 2.0 * max(1.0, b["bbox"][2] - b["bbox"][0])
-                and not ARXIV_SIDE_RE.search(b.get("text", ""))
-            ]
+            p1_top = [b for b in per_page_raw[1] if b["bbox"][1] < page_dims[1][1] * 0.40]
             if p1_top:
                 p1_title_bbox = max(p1_top, key=lambda b: b["max_font_size"])["bbox"]
 
@@ -452,12 +411,13 @@ def extract_ordered_blocks(
                 is_top = y_mid <= ph * 0.11
                 is_bot = y_mid >= ph * 0.89
                 is_very_edge = y_mid <= ph * 0.075 or y_mid >= ph * 0.93
-                is_pub_footer = bool(PUBLISHER_FOOTER_RE.search(txt)) and (y_mid >= ph * 0.85 or y_mid <= ph * 0.11) and len(txt) <= 220
                 norm = _normalize_hf_text(txt)
-                is_footnote_like = (is_bot or y_mid >= ph * 0.85) and FOOTNOTE_START_RE.match(txt) and edge_counts[norm] < 2 and not is_pub_footer
-                if (is_top or is_bot or is_pub_footer) and not is_footnote_like and (
+                is_footnote_like = is_bot and FOOTNOTE_START_RE.match(txt) and edge_counts[norm] < 2
+                imprint = (pnum == 1 and y_mid >= ph * 0.89 and len(txt) <= 260
+                           and b["avg_font_size"] < body_font_size * 0.94 and IMPRINT_RE.match(txt))
+                if (is_top or is_bot) and not is_footnote_like and (
                     PAGE_NUM_ONLY_RE.match(txt)
-                    or is_pub_footer
+                    or imprint
                     or (edge_counts[norm] >= 2 and len(txt) <= 160)
                     or (is_very_edge and b["avg_font_size"] <= body_font_size * 0.92 and len(txt) <= 120)
                 ):

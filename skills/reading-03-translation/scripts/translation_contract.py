@@ -26,16 +26,19 @@ def resolve_contract(result: dict, contract: Any, products: dict, supplied: dict
     required = required_contract_fields(contract)
     issues: list[dict] = []
     # Only protect core runtime envelope keys; allow Agent contract_values to override custom schemas
-    protected = {"case_id", "parse_status", "case_status"}
+    protected = {"case_id", "status", "parse_status", "case_status", "verification", "metrics", "artifacts", "qa_report"}
+    generated = {"segments", "bilingual_segments", "translations", "translation", "translated_text",
+                 "translation_text", "evidence", "source_map", "evidence_map", "tables_bilingual"}
     for field, spec in specs.items():
-        if field in supplied and field not in protected:
+        candidate = result.get(field, products.get(field))
+        keep_generated = field in generated and candidate and field_conforms(spec, candidate, contract)
+        if field in supplied and field not in protected and not keep_generated:
             result[field] = supplied[field]
         elif field == "glossary" and (spec == "array" or (isinstance(spec, dict) and spec.get("type") == "array")):
             result[field] = products["terminology"]
-        elif field == "status" and result.get(field) == "completed" and isinstance(spec, dict):
-            choices = spec.get("enum", [])
-            if isinstance(choices, list) and choices and "completed" not in choices:
-                result[field] = pick_status_value(contract, "success")
+        elif field == "status" and not field_conforms(spec, result[field], contract):
+            intent = {"completed": "success", "refused": "unable", "unverifiable": "unable"}.get(result[field], "partial")
+            result[field] = pick_status_value(contract, intent)
         elif field not in result and field in products:
             val = products[field]
             if field_conforms(spec, val, contract):

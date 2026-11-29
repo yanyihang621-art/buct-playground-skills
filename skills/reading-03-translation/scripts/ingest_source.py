@@ -480,7 +480,7 @@ def _parse_pdf_cached(path, folder, ocr_mode, save_crops, max_pages):
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-    key = {"version": 2, "sha256": digest.hexdigest(), "ocr": ocr_mode, "crops": save_crops, "max_pages": max_pages}
+    key = {"version": 4, "sha256": digest.hexdigest(), "ocr": ocr_mode, "crops": save_crops, "max_pages": max_pages}
     cached = folder / "document.json"
     if cached.is_file():
         try:

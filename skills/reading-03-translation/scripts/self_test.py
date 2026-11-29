@@ -244,7 +244,8 @@ def check_semantic_faults() -> Dict[str, bool]:
     for i, item in enumerate(segments["segments"], 1):
         item["source_locator"] = {"paragraph_id": f"p{i}", "source": "synthetic.json"}
     ids = [s["segment_id"] for s in segments["segments"]]
-    glossary = {"entries": []}
+    glossary = {"entries": [{"source_term": en, "target_zh": zh, "status": "locked"}
+                             for en,zh in (("rainfall", "降雨"), ("irrigation", "灌溉"))]}
     good = dict(zip(ids, ["降雨重塑海岸沉积物。", "降雨未增加径流，但灌溉增加了径流。",
                           "__NUM_002__ 个样本中的变化可能达到 __NUM_001__ __CIT_001__。", "$x=1$", "传感器的采样频率为 __NUM_001__。"]))
 
@@ -302,11 +303,11 @@ def check_sentence_and_table_coverage(root: Path) -> dict:
             authoring.pop(ids[missing])
         path = root / (name + ".json")
         write_json_atomic(path, authoring)
-        return run_translation_pipeline(inputs, root / "work", root / name / "result.json",
-                                        translations_json=path)["result"]
+        run = run_translation_pipeline(inputs, root / "work", root / name / "result.json", translations_json=path)
+        return {**run["result"], "sentence_rows": run["bilingual"]["segments"], "qa_report": run["qa_report"]}
 
     reviewed = publish("reviewed")
-    pairs = next(s["sentence_alignment"] for s in reviewed["segments"] if s["source_text"] == paragraph)
+    pairs = next(s["sentence_alignment"] for s in reviewed["sentence_rows"] if s["source_text"] == paragraph)
     omitted = publish("omitted", {"target_text": "".join(clauses[:2])})
     swapped = publish("swapped", {"target_text": "北侧样线移动了 24 mm。南侧样线移动了 12 mm。" + clauses[2]})
     gap = publish("table-gap", missing="No visible change")
@@ -323,7 +324,8 @@ def check_sentence_and_table_coverage(root: Path) -> dict:
             [v.get("sentence_id") for v in swapped["qa_report"]["violations"] if v["check"] == "sentence_alignment"] ==
             [p["sentence_id"] for p in pairs[:2]],
         "untranslated_table_cell_located": gap["status"] == "partial" and
-            any(u.get("segment_id") == ids["No visible change"] for u in gap["uncertainties"]),
+            any(u.get("segment_id") == ids["No visible change"] or ids["No visible change"] in u.get("segment_ids", [])
+                for u in gap["uncertainties"]),
         "natural_join_with_clause_map": joined["status"] == "completed" and joined["verification"]["passed"],
     }
 
@@ -469,7 +471,8 @@ def main() -> int:
     _build_t4_encrypted_and_scanned(t4a_pdf, t4b_pdf)
 
     t1_case = fix_dir / "t1_case.json"
-    write_json_atomic(t1_case, {"case_id": "synthetic-catalysis", "input_files": [str(t1_pdf)], "custom_glossary": {"Cu-ZnO-Al2O3": "Cu-ZnO-Al2O3"}})
+    write_json_atomic(t1_case, {"case_id": "synthetic-catalysis", "input_files": [str(t1_pdf)],
+                               "custom_glossary": {"Cu-ZnO-Al2O3": "Cu-ZnO-Al2O3", "catalytic selectivity": "催化选择性"}})
 
     o1 = translated_fixture(t1_pdf, out_root / "t1", t1_case)
     neg = _run_negative_fault_tests(o1["bilingual"], o1["segments"], o1["glossary"])

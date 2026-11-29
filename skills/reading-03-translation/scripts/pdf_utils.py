@@ -127,76 +127,55 @@ SYMBOL_FONT_CHAR_MAP: Dict[str, str] = {
 COMPOUND_HYPHEN_PREFIXES = {
     "self",
     "non",
+    "co",
+    "pre",
+    "post",
+    "multi",
     "cross",
     "well",
+    "high",
+    "low",
     "two",
     "three",
     "four",
     "five",
+    "sub",
+    "anti",
     "semi",
+    "inter",
+    "intra",
+    "re",
+    "over",
+    "under",
+    "micro",
+    "macro",
+    "nano",
+    "meta",
     "quasi",
     "pseudo",
+    "ultra",
+    "hyper",
+    "super",
+    "counter",
     "mid",
+    "full",
+    "half",
+    "single",
+    "double",
+    "multi",
+    "solid",
+    "gas",
+    "liquid",
+    "long",
+    "short",
+    "real",
+    "open",
+    "closed",
+    "state",
+    "x",
+    "p",
+    "n",
 }
-
-COMPOUND_HYPHEN_PAIRS = {
-    ("fine", "tuned"),
-    ("fine", "tuning"),
-    ("pre", "train"),
-    ("pre", "trained"),
-    ("pre", "training"),
-    ("task", "specific"),
-    ("left", "to"),
-    ("right", "to"),
-    ("state", "of"),
-    ("end", "to"),
-    ("sentence", "level"),
-    ("token", "level"),
-    ("word", "level"),
-    ("character", "level"),
-    ("feature", "based"),
-    ("bi", "directional"),
-    ("multi", "task"),
-    ("multi", "head"),
-    ("multi", "layer"),
-    ("high", "level"),
-    ("low", "level"),
-    ("real", "world"),
-    ("open", "domain"),
-    ("long", "range"),
-    ("short", "term"),
-    ("long", "term"),
-    ("full", "length"),
-    ("half", "life"),
-}
-
-C0_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uf8e5-\uf8ff]")
-MID_HYPHEN_WORD_RE = re.compile(r"\b([A-Za-z]{2,})-([a-z]{2,})\b")
-MID_PLAIN_WORD_RE = re.compile(r"\b([A-Za-z]{4,})\b")
-
-
-def clean_math_control_chars(text: str) -> str:
-    """Strip C0 control chars (e.g. TeX CMEX/CMSY glyphs) while keeping tabs/newlines and Unicode."""
-    if not text:
-        return text
-    return C0_CONTROL_RE.sub("", text)
-
-
-def collect_hyphen_vocab(texts: Sequence[str]) -> Tuple[set[str], set[str]]:
-    """Collect mid-line hyphenated compounds and unhyphenated words across a document."""
-    hyphenated: set[str] = set()
-    plain: set[str] = set()
-    for txt in texts:
-        if not txt:
-            continue
-        for line in txt.splitlines():
-            # Exclude trailing line-end hyphenated fragment from mid-line vocabulary
-            body = re.sub(r"[A-Za-z]+-$", "", line.strip())
-            for m in MID_HYPHEN_WORD_RE.finditer(body):
-                hyphenated.add(f"{m.group(1)}-{m.group(2)}".lower())
-            for m in MID_PLAIN_WORD_RE.finditer(body):
-                plain.add(m.group(1).lower())
-    return hyphenated, plain
 
 CID_PATTERN = re.compile(r"\(cid:\d+\)")
 
@@ -383,19 +362,14 @@ def detect_garbled_metrics(text: str) -> Dict[str, Any]:
     }
 
 
-def dehyphenate_lines(
-    lines: Sequence[str],
-    hyphen_vocab: Optional[Tuple[set[str], set[str]]] = None,
-) -> Tuple[str, List[Dict[str, str]]]:
-    """Join soft line-end hyphens across lines while preserving genuine compounds."""
+def dehyphenate_lines(lines: Sequence[str]) -> Tuple[str, List[Dict[str, str]]]:
+    """Join soft line-end hyphens across lines while preserving compound prefixes."""
     cleaned_lines = [ln.strip() for ln in lines if ln and ln.strip()]
     if not cleaned_lines:
         return "", []
 
     changes: List[Dict[str, str]] = []
     out_parts: List[str] = [cleaned_lines[0]]
-
-    hyphenated_set, plain_set = hyphen_vocab if hyphen_vocab is not None else (set(), set())
 
     for nxt in cleaned_lines[1:]:
         prev = out_parts[-1]
@@ -405,24 +379,7 @@ def dehyphenate_lines(
             prefix = m_prev.group(1)
             suffix = m_next.group(1)
             rest = m_next.group(2)
-            p_low = prefix.lower()
-            s_low = suffix.lower()
-            cand_hyphen = f"{p_low}-{s_low}"
-            cand_plain = f"{p_low}{s_low}"
-
-            keep_hyphen = False
-            if hyphen_vocab is not None:
-                if cand_hyphen in hyphenated_set and cand_plain not in plain_set:
-                    keep_hyphen = True
-                elif cand_plain in plain_set and cand_hyphen not in hyphenated_set:
-                    keep_hyphen = False
-                elif p_low in COMPOUND_HYPHEN_PREFIXES or (p_low, s_low) in COMPOUND_HYPHEN_PAIRS:
-                    keep_hyphen = True
-            else:
-                if p_low in COMPOUND_HYPHEN_PREFIXES or (p_low, s_low) in COMPOUND_HYPHEN_PAIRS:
-                    keep_hyphen = True
-
-            if keep_hyphen:
+            if prefix.lower() in COMPOUND_HYPHEN_PREFIXES:
                 out_parts[-1] = prev + nxt
                 changes.append(
                     {

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,6 +23,7 @@ from output_contract import (
     required_contract_fields,
 )
 from pdf_utils import write_json_atomic, write_text_lf
+from read_batch import batch_plan
 
 _SKIP_BRIEF_KEYS = {
     "case_id", "output_contract", "expected_output", "schema",
@@ -81,16 +81,23 @@ def _build_case_brief(
     segs = segments_data.get("segments", [])
     translatable = [s for s in segs if not s.get("auto_verbatim")]
     verbatim_cnt = len(segs) - len(translatable)
-    batches = max(1, math.ceil(len(translatable) / 20)) if translatable else 0
+    batches = batch_plan(segs)
 
     lines.append(f"## 3. Source Papers & Segment Plan")
     for p in papers:
-        lines.append(f"- `{p.get('paper_id')}`: {p.get('title') or p.get('source_file')} | format={p.get('format')} | status={p.get('status')} | pages={p.get('page_count')}")
+        lines.append(f"- `{p.get('paper_id')}`: {p.get('title') or p.get('source_file')} | format={p.get('format')} | status={p.get('status')}")
     lines.append(
-        f"- Total segments: `{len(segs)}` | Translatable: `{len(translatable)}` (`{batches}` batch(es) at 20/batch) | Auto-verbatim (authors/refs/eqs/numeric cells): `{verbatim_cnt}`"
+        f"- Total segments: `{len(segs)}` | Translatable: `{len(translatable)}` | Planned windows: `{len(batches)}` | Auto-verbatim: `{verbatim_cnt}`"
     )
     if segments_data.get("translation_scope"):
         lines.append(f"- Applied scope: `{json.dumps(segments_data['translation_scope'], ensure_ascii=False)}`")
+    if segments_data.get("scope_resolution"):
+        lines.append(f"- Scope decision: `{segments_data['scope_resolution']}`.")
+    if segments_data.get("out_of_scope_warnings"):
+        lines.append("- Original extraction notices outside the selected pages: "
+                     + json.dumps(segments_data["out_of_scope_warnings"], ensure_ascii=False))
+    if batches:
+        lines.append("- Window starts (zero-based queue offsets): " + ", ".join(str(b["start"]) for b in batches))
     if segments_data.get("uncertainties"):
         lines.append("- Uncertainties:")
         for u in segments_data["uncertainties"]:
@@ -130,6 +137,12 @@ def run_prepare(
     contract = case_data.get("output_contract")
 
     existed_before = (out_dir / "result.json").exists()
+    if existed_before:
+        try:
+            previous = json.loads((out_dir / "result.json").read_text(encoding="utf-8-sig"))
+            existed_before = isinstance(previous, dict) and previous.get("case_id", case_id) == case_id
+        except (ValueError, OSError):
+            existed_before = False
     if not existed_before:
         # Write immediate early checkpoint
         early = build_skeleton(contract, case_id, status_intent="partial")
@@ -170,23 +183,24 @@ def run_prepare(
             {"segment_id": s["segment_id"], "target_text": "", "rationale": ""}
             for s in segs_data.get("segments", []) if not s.get("auto_verbatim")
         ][:3],
-        "contract_values": build_skeleton(contract, case_id, status_intent="success") if contract else {},
+        "contract_values": {},
     }
     write_json_atomic(work_dir / "answer_template.json", template)
 
     translatable_cnt = prep.get("translatable_count", 0)
-    batches = max(1, math.ceil(translatable_cnt / 20)) if translatable_cnt else 0
+    batches = batch_plan(segs_data["segments"])
+    write_json_atomic(work_dir / "batches.json", batches)
     summary = [
-        f"CASE_ID: {case_id} | DOC_STATUS: {prep['status']} | TOTAL_SEGMENTS: {prep['segment_count']} | TRANSLATABLE: {translatable_cnt} ({batches} batches @ 20/batch)",
+        f"CASE_ID: {case_id} | DOC_STATUS: {prep['status']} | TOTAL_SEGMENTS: {prep['segment_count']} | TRANSLATABLE: {translatable_cnt} ({len(batches)} windows; {work_dir / 'batches.json'})",
         f"CASE_BRIEF: {brief_path} (READ THIS IN FULL)",
         f"SEGMENTS_INDEX: {prep['segments_path']}",
-        f"GLOSSARY: {prep['glossary_path']} ({glos_data.get('entry_count', 0)} locked/verbatim, {len(glos_data.get('candidate_terms', []))} candidates)",
+        f"GLOSSARY: {prep['glossary_path']} ({glos_data.get('entry_count', 0)} entries, {len(glos_data.get('candidate_terms', []))} candidates)",
         "--- CONTRACT SUMMARY ---",
         format_contract_tree(contract, max_len=4000),
         "--- NEXT ---",
         f"1. Read {brief_path} for full instructions, contract, scope, and candidate terms.",
-        f"2. Read batches via: python3 -B {SCRIPT_DIR / 'read_batch.py'} --work {work_dir} --start 0 --count 20",
-        f"3. Write translated batch JSON(s) under {drafts_dir}/ (e.g. 001.json) or {work_dir / 'translations.json'}, then run finalize.py --work {work_dir} --out {out_dir}.",
+        f"2. Start with python3 -B {SCRIPT_DIR / 'read_batch.py'} --work {work_dir} --start 0 and follow next_start until null.",
+        f"3. Save authored rows to {work_dir / 'drafts.json'} (or {drafts_dir}/*.json), then run finalize.py --work {work_dir} --out {out_dir}.",
     ]
     print("\n".join(summary))
     return prep

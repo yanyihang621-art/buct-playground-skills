@@ -1,30 +1,27 @@
-# Local Validation & Baseline Comparison (`reading-03-translation`)
+# 阅读 03 公开论文对照
 
-> **Disclaimer**: All measurements below come from local synthetic fixtures (`scripts/self_test.py`) run for engineering regression testing. They do not represent official hidden test cases or competition scores.
+2026-11-29，本版从 61 分提交记录对应的 Git 版本 `c4be615` 修改，使用同一组公开论文、指定术语、中英对照片段及故障样本复跑。43 分版取自提交 123889 的实际打包文件。官方案例、评分服务和模型调用均由赛方另行运行。
 
-## 1. Synthetic Regression Suite (`scripts/self_test.py --compare-baseline`)
+| 场景 | 61 分基线 | 43 分版本 | 本版 |
+|---|---:|---:|---:|
+| BERT 仅译摘要与第 1 节，实际入选原文段 | 351 | 400 | 10 |
+| 两节中可逐句对应的独立译文单元（含标题） | 27/30 | 30/30 | 30/30 |
+| 上述两节的严格检查退出码 | 1 | 1 | 0 |
+| Adam 摘要、规定合法嵌套对象的退出码 | 1 | 0 | 0 |
+| Adam 摘要、故意填错方法枚举的退出码 | 1 | 1 | 1 |
+| 正确科学计数写法 / 错温度 / 反转否定的退出码 | 1 / 1 / 1 | 1 / 1 / 1 | 0 / 1 / 1 |
 
-- **Command**: `PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/self_test.py --out-dir ../r03-selftest --compare-baseline`
-- **Result**: `all_passed: true` (all 5 fixture suites + 3 semantic/localization regression groups passing)
+在完整 BERT 论文上，本版 5 窗覆盖全部 328 个待译 ID，各出现一次。全文另含 99 个可以原样保留的单元。此次全文用例仅提供了摘要和引言译稿，程序按未完成交付。BERT 范围用例和 Adam 摘要用例分别提交了完整的审阅译稿。数值核对通过 PDF 页码、段首尾或表格坐标回到原文。BERT 物理第 7 页的原表 2 中，BERT Base 单模型开发集 EM 为 80.8，F1 为 88.5，测试集两格均为破折号。按自然语言及显式表号选取表 2 都定位到上述页，19 项待译内容覆盖题注、表头、行名，26 个数值从原 PDF、结构化表到译表逐格一致。
 
-| Suite / Group | Focus | Observed Result |
-|---|---|---|
-| `t1_bilingual_catalysis` | Domain catalysis paper, locked terms (`6`), formula retention (`1` verbatim), 4 negative fault injections (dropped formula, term drift, dropped negation, dropped segment) | `passed: true`, `10` translated / `1` verbatim (`9` sentence pairs), `4/4` negative fault tests caught |
-| `t2_multi_page_long` | Cross-page 3-page layout order, section scopes, multi-page coherence, `8` locked terms | `passed: true`, `pages_covered: [1, 2, 3]`, `7/7` translated, `uncertainty_count: 0` |
-| `t3_tables_and_regions` | Structured tables (`1` mapped), regional descriptors, `2` locked terms | `passed: true`, `7/7` translated, `protected_token_fidelity: 1.0` |
-| `t4a_encrypted_refusal` | Encrypted PDF refusal without guessing | `passed: true`, `status: "refused"` |
-| `t4b_scanned_partial` | Scanned image-only PDF honest uncertainty reporting | `passed: true`, `status: "partial"`, `uncertainties: 3` |
-| `semantic_regressions` | Scope limit & missing paragraph report, English copy rejection, wrong-clause negation, `12 Hz` unit drift, invented quantity, lost modality | `10/10` booleans `true` |
-| `sentence_and_table_regressions` | Multi-sentence character spans, omitted tail detection, swapped N/S quantities, untranslated table cell, clause join via `sentence_targets` | `7/7` booleans `true` |
-| `clean_localization_and_contracts` | Numeric cell `auto_verbatim` compaction + `rows_zh` preservation, localized cross-refs & Chinese comma clause merging, closed schema + `contract_values` via `prepare.py` -> `finalize.py` | `5/5` booleans `true` |
+另用 21 条正确译稿和 19 项人为引入的错误对比质检。43 分版误拦 11 条正确译稿，检出 17 项错误；本版接受全部正确译稿，检出全部 19 项错误。样本包含引文分隔符、等值科学计数、限定条件、错配数值单位、绝对百分点和相对百分比。该小组仅衡量所列扰动。跨段指代及没有明示标识的作用域仍需要读者回查。
 
-## 2. Source-Copy Control Baseline vs Authored Translation (`t1`)
+## 复核方法
 
-| Metric | Source-Copy Control | Authored Skill Output |
-|---|---:|---:|
-| `translated_count` | `0 / 11` | `10 / 11` (+`1` verbatim) |
-| `alignment_completeness` | `0.0` | `1.0` |
-| `protected_token_fidelity` | `0.0` | `1.0` |
-| `terminology_consistency` | `0.0` | `1.0` |
-| `negation_preservation` | `0.0` | `1.0` |
-| `passed` | `false` | `true` (`skill_wins: true`) |
+公开论文使用 [Devlin 等的 BERT 论文](https://aclanthology.org/N19-1423/) 和 [Kingma 与 Ba 的 Adam 论文](https://arxiv.org/abs/1412.6980)。按 [四组公开测试说明](../evals/evals.json) 准备材料并运行 [使用步骤](../SKILL.md)。比较时固定论文版本、范围、词表及译稿。分别统计实际入选段、译文单元与原文的对应、合同校验结果、默认读窗次数。读窗次数是本地脚本调用次数，未测模型总请求数或生成译稿用时。
+
+```sh
+python3 -B scripts/self_test.py --out-dir /tmp/r03-selftest --compare-baseline
+python3 -B scripts/semantic_regression.py --out-dir /tmp/r03-semantics
+```
+
+对比另一个有 prepare/finalize 入口的版本时，向 `semantic_regression.py` 传入 `--skill <目录>` 和不同的输出路径。在 `semantic_regression.json` 中检查哪些原文 ID 产生了阻断。官方历史评语没有披露分项或逐案例扣分，以上数据仅用于复现问题和比较修改效果。

@@ -1,11 +1,49 @@
 {
-  "_example_notice": "Selected fields from the synthetic example_case.json + example_draft.json run. This is an interface example only.",
-  "schema_version": "reading-03-translation-result/v2",
+  "schema_version": "reading-03-translation-result/v4",
   "challenge_id": "product-arena-01-5a9928c1",
   "case_id": "example-reading03-upper-layer",
   "status": "completed",
   "parse_status": "ok",
   "case_status": "complete",
+  "source_lang": "en",
+  "target_lang": "zh-CN",
+  "sources": [
+    {
+      "paper_id": "paper_1",
+      "source_file": "case.json#/source_text",
+      "format": "json",
+      "title": "inline",
+      "status": "success"
+    }
+  ],
+  "tables_bilingual": [],
+  "glossary": {
+    "schema_version": "reading-03-glossary/v1",
+    "source_lang": "en",
+    "target_lang": "zh-CN",
+    "entry_count": 1,
+    "entries": [
+      {
+        "term_id": "term_001",
+        "source_term": "upper layer",
+        "aliases": [],
+        "target_zh": "上层",
+        "core_zh": "上层",
+        "domain": "custom",
+        "origin": "case",
+        "status": "locked",
+        "keep_acronym": false,
+        "forbidden_drifts": [],
+        "first_seen": {
+          "page": 1,
+          "block_id": "p1_b01"
+        },
+        "source_occurrences": 1
+      }
+    ],
+    "candidate_terms": []
+  },
+  "summary": "1 translated, 0 verbatim, 0 pending; 0 must_fix, 0 warnings.",
   "metrics": {
     "segment_count": 1,
     "translated_count": 1,
@@ -19,7 +57,20 @@
     "locked_term_count": 1,
     "uncertainty_count": 0
   },
-  "summary": "1/1 segments rendered; 0 must_fix, 0 warnings.",
+  "artifacts": {
+    "bilingual_md": "translation/bilingual.md",
+    "glossary_json": "translation/glossary.json",
+    "qa_report_json": "translation/qa_report.json"
+  },
+  "uncertainties": [],
+  "change_records": [
+    {
+      "action": "align_and_verify",
+      "translated": 1,
+      "verbatim": 0,
+      "pending": 0
+    }
+  ],
   "verification": {
     "passed": true,
     "check_count": 8,
@@ -37,25 +88,24 @@
     "must_fix_count": 0,
     "warnings_count": 0
   },
-  "artifacts": {
-    "document_json": "translation/document.json",
-    "segments_json": "translation/segments.json",
-    "glossary_json": "translation/glossary.json",
-    "qa_report_json": "translation/qa_report.json",
-    "bilingual_doc_json": "translation/bilingual_doc.json",
-    "bilingual_md": "translation/bilingual.md",
-    "bilingual_html": "translation/bilingual.html",
-    "zh_only_md": "translation/zh_only.md"
-  },
   "bilingual_segments": [
     {
       "segment_id": "seg_0001_p1_b01",
+      "role": "body",
       "source_text": "Only the upper layer changed at 12 Hz.",
       "target_text": "在 12 Hz 下仅上层发生了变化。",
+      "status": "translated",
       "source_locator": {
         "source": "case.json#/source_text",
         "json_pointer": "#/source_text"
-      }
+      },
+      "source_spans": [
+        {
+          "source": "case.json#/source_text",
+          "json_pointer": "#/source_text"
+        }
+      ],
+      "rationale": "保留频率 12 Hz、约束词 only（仅）及指定术语上层。"
     }
   ]
 }
