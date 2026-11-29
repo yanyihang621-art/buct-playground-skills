@@ -146,6 +146,41 @@ def select_material(input_path, case, out_dir, excluded_dirs=()):
     return selected, auxiliary, warnings
 
 
+def glossary_entries(value, source):
+    """Read an inline or file-backed JSON glossary and identify unusable entries."""
+    if isinstance(value, dict):
+        for key in ("entries", "terms"):
+            if isinstance(value.get(key), (list, dict)):
+                value = value[key]
+                break
+    if value is None:
+        return {}, []
+    if isinstance(value, dict):
+        rows = value.items()
+    elif isinstance(value, list):
+        rows = []
+        for item in value:
+            if isinstance(item, dict):
+                rows.append((item.get("source_term") or item.get("term_en") or item.get("source"),
+                             item.get("target_zh") or item.get("term_zh") or item.get("target")))
+            else:
+                rows.append((None, None))
+    else:
+        return {}, [{"code": "unreadable_glossary", "source": source, "detail": "Expected a term map or a list of entries."}]
+    terms, issues = {}, []
+    for position, (term, target) in enumerate(rows, 1):
+        if not all(isinstance(v, str) and v.strip() for v in (term, target)):
+            issues.append({"code": "invalid_glossary_entry", "source": source, "entry": position,
+                           "detail": "A nonempty source term and translation are required."})
+            continue
+        term, target = term.strip(), target.strip()
+        if term in terms and terms[term] != target:
+            issues.append({"code": "glossary_conflict", "source": source, "entry": position, "term": term})
+        else:
+            terms[term] = target
+    return terms, issues
+
+
 def read_glossary_files(root, case, auxiliary):
     """Load designated term maps without treating supporting documents as papers."""
     requested = [name for key in ("glossary_file", "glossary_path", "terminology_file") for name, _ in _files(case.get(key))]
@@ -162,24 +197,15 @@ def read_glossary_files(root, case, auxiliary):
             if not path.is_relative_to(root):
                 raise ValueError("Glossary path outside input")
             if path.suffix.lower() == ".json":
-                rows = json.loads(path.read_text(encoding="utf-8-sig"))
-                if isinstance(rows, dict):
-                    rows = rows.get("entries", rows.get("terms", rows))
-                if isinstance(rows, dict):
-                    rows = rows.items()
-                elif isinstance(rows, list):
-                    rows = [(x.get("source_term") or x.get("term_en") or x.get("source"),
-                             x.get("target_zh") or x.get("term_zh") or x.get("target"))
-                            for x in rows if isinstance(x, dict)]
-                else:
-                    raise ValueError("Unsupported JSON glossary")
+                cleaned, entry_issues = glossary_entries(json.loads(path.read_text(encoding="utf-8-sig")), name)
+                issues.extend(entry_issues)
             elif path.suffix.lower() in {".csv", ".tsv"}:
                 with path.open(encoding="utf-8-sig", newline="") as stream:
                     rows = [(r[0], r[1]) for r in csv.reader(stream, delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
                             if len(r) >= 2 and r[0].lower().strip() not in {"source", "source_term", "term_en", "english", "英文"}]
+                cleaned = {a.strip(): b.strip() for a, b in rows if a.strip() and b.strip()}
             else:
                 raise ValueError("Supply JSON, CSV or TSV terminology, or review the auxiliary file manually.")
-            cleaned = {a.strip(): b.strip() for a, b in rows if isinstance(a, str) and a.strip() and isinstance(b, str) and b.strip()}
             if not cleaned:
                 raise ValueError("No term pairs in glossary")
             for term, translation in cleaned.items():
@@ -189,7 +215,9 @@ def read_glossary_files(root, case, auxiliary):
                     terms[term] = translation
         except (OSError, ValueError, csv.Error) as exc:
             issues.append({"code": "unreadable_glossary", "source": name, "detail": str(exc)})
-    return terms, issues
+    inline, entry_issues = glossary_entries(case.get("custom_glossary"), "case.json#/custom_glossary")
+    terms.update(inline)
+    return terms, issues + entry_issues
 
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"

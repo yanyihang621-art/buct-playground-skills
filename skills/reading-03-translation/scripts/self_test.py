@@ -349,6 +349,7 @@ def check_clean_localization_and_contracts(root: Path) -> Dict[str, bool]:
     (nested / "domain.tsv").write_text("source_term\ttarget_zh\nRainfall\t降雨\n", encoding="utf-8")
     case = {"case_id": "synthetic-coast", "target_file": "materials/paper.docx", "input_files": [
             "a_reference.md", {"path": "materials/domain.tsv", "role": "glossary"}],
+            "custom_glossary": [{"source_term": "sediment", "target_zh": "沉积物"}],
             "output_contract": {"type": "object", "required": ["bilingual_segments", "review_note"],
                                 "properties": {"bilingual_segments": {"type": "array"},
                                                "review_note": {"type": "string"}}}}
@@ -364,6 +365,7 @@ def check_clean_localization_and_contracts(root: Path) -> Dict[str, bool]:
         and res_io["case_id"] == case["case_id"]
         and res_io["review_note"] == ov["contract_values"]["review_note"]
         and res_io["bilingual_segments"][0]["source_locator"] == original["source_locator"]
+        and any(e["source_term"] == "sediment" and e["status"] == "locked" for e in res_io["glossary"]["entries"])
         and any(e["source_term"] == "Rainfall" and e["target_zh"] == "降雨" for e in res_io["glossary"]["entries"])
     )
 

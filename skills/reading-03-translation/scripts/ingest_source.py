@@ -8,6 +8,8 @@ import hashlib
 import html as html_lib
 import json
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -20,6 +22,7 @@ from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
 from material_sources import docx_units, json_paragraphs, read_case, select_material
+from diagnose_pdf import fitz as pdf_engine
 from parse_pdf import run_parse_pipeline
 from pdf_utils import write_json_atomic
 
@@ -474,13 +477,125 @@ def parse_markdown_or_text(path: Path, raw: Optional[str] = None) -> Dict[str, A
     }
 
 
+def _read_poppler_text(path, command, max_pages):
+    """Translate Poppler's form-feed-separated text into the existing block schema."""
+    args = [command, "-enc", "UTF-8", "-eol", "unix"]
+    if max_pages is not None:
+        args.extend(["-l", str(max_pages)])
+    empty_doc = parse_markdown_or_text(path, "")
+    empty_doc["diagnostics"].update(page_count=None, analyzed_pages=0, page_profiles=[], page_number_map=[])
+    try:
+        run = subprocess.run([*args, str(path.resolve()), "-"], capture_output=True, timeout=45)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        empty_doc.update(status="partial", uncertainties=[{"code": "pdftotext_unavailable", "detail": str(exc)}])
+        return empty_doc
+    contents = run.stdout.decode("utf-8", errors="replace")
+    error = run.stderr.decode("utf-8", errors="replace").strip()
+    if run.returncode and not contents.replace("\f", "").strip():
+        locked = run.returncode == 3 or re.search(r"password|encrypt|permission", error, re.I) is not None
+        corrupt = re.search(r"not a PDF|couldn't find trailer|couldn't read xref|damaged", error, re.I) is not None
+        empty_doc.update(status="refused" if locked or corrupt else "partial",
+                         uncertainties=[{"code": "encrypted_pdf" if locked else "corrupt_pdf" if corrupt else "pdftotext_failed",
+                                         "detail": error[:350] or f"pdftotext exited {run.returncode}."}])
+        empty_doc["diagnostics"].update(encrypted=locked, corrupt=corrupt)
+        return empty_doc
+
+    pages = contents.split("\f")
+    if len(pages) > 1 and not pages[-1].strip():
+        pages.pop()  # page terminator; an actual blank page before it is retained
+    lines, origin, blank_pages = [], {}, []
+    for pno, page in enumerate(pages, 1):
+        if not page.strip():
+            blank_pages.append(pno)
+        physical = page.splitlines()
+        i = 0
+        while i < len(physical):
+            first = i + 1
+            line = physical[i]
+            # Poppler may separate a heading number and its title into successive
+            # blocks. Only combine an isolated number and a short, isolated title.
+            if re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){0,3}\.?", line.strip()):
+                j = i + 1
+                while j < min(i + 4, len(physical)) and not physical[j].strip():
+                    j += 1
+                if (j < len(physical) and re.fullmatch(r"[A-Z][\w /&'’():-]{0,85}", physical[j].strip())
+                        and (j + 1 == len(physical) or not physical[j + 1].strip())):
+                    line = line.strip() + " " + physical[j].strip()
+                    i = j
+            elif line.strip().casefold() in {"abstract", "references", "acknowledgments", "acknowledgements"}:
+                line = "## " + line.strip()
+            lines.append(line)
+            origin[len(lines)] = (pno, first, i + 1)
+            i += 1
+        lines.append("")  # prevent a paragraph spanning two physical pages
+    doc = parse_markdown_or_text(path, "\n".join(lines))
+    doc["diagnostics"] = {"source_file": str(path), "backend": "pdftotext", "analyzed_pages": len(pages),
+                          "page_count": len(pages) if max_pages is None else None,
+                          "encrypted": False, "corrupt": False}
+    doc["uncertainties"] = [{"code": "text_layer_only", "severity": "info",
+                             "detail": "Only the PDF text layer was read. Column order, diagrams, table geometry, image labels and formula layout require visual review."}]
+    if blank_pages:
+        doc["uncertainties"].append({"code": "scanned_no_text", "severity": "high", "pages": blank_pages,
+                                     "detail": "No extractable text on these physical pages; OCR or visual review is needed."})
+    if run.returncode or "\ufffd" in contents:
+        doc["uncertainties"].append({"code": "pdftotext_incomplete", "severity": "high",
+                                     "detail": error[:350] or "The text contains undecodable characters."})
+    if blank_pages or run.returncode or "\ufffd" in contents or not doc["blocks"]:
+        doc["status"] = "partial"
+
+    def place(item):
+        # Text parser uses line numbers in bbox. Never publish these as PDF geometry.
+        box = item.pop("bbox", None)
+        if box is None or int(box[1]) not in origin:
+            return
+        page, first, first_end = origin[int(box[1])]
+        end_page, _, last = origin.get(int(box[3]), (page, first, first_end))
+        item.update(page=page, printed_page=None, source_locator={"pdf_page": page,
+                    "page_line_start": first, "page_line_end": last if page == end_page else first})
+        item.pop("column", None)
+        if "pages" in item:
+            item["pages"] = [page]
+        item.pop("bboxes_by_page", None)
+        item.pop("confidence", None)
+        item["extraction_method"] = "pdftotext"
+        for child in item.get("children", []):
+            place(child)
+
+    for item in [*doc["blocks"], *doc["sections"], *doc["tables"], *doc["references"], *doc["formulas"]["display_equations"]]:
+        place(item)
+    page_blocks, remapped, block_pages = {}, {}, {}
+    for block in doc["blocks"]:
+        page = block["page"]
+        page_blocks[page] = page_blocks.get(page, 0) + 1
+        block["source_locator"]["page_block"] = page_blocks[page]
+        new_id = f"p{page}_b{page_blocks[page]:02d}"
+        remapped[block["block_id"]] = new_id
+        block["block_id"] = new_id
+        block_pages[new_id] = page
+
+    def remap_members(item):
+        item["block_ids"] = [remapped[k] for k in item.get("block_ids", []) if k in remapped]
+        pages = [block_pages[k] for k in item["block_ids"]]
+        for child in item.get("children", []):
+            pages.extend(remap_members(child))
+        if pages and "page_start" in item:
+            item.update(page_start=min(pages), page_end=max(pages))
+        return pages
+
+    for item in [*doc["sections"], *doc["formulas"]["display_equations"]]:
+        remap_members(item)
+    return doc
+
+
 def _parse_pdf_cached(path, folder, ocr_mode, save_crops, max_pages):
     """Reuse the parsing pass across the prepare and render phases for identical bytes and options."""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-    key = {"version": 4, "sha256": digest.hexdigest(), "ocr": ocr_mode, "crops": save_crops, "max_pages": max_pages}
+    fallback = shutil.which("pdftotext") if pdf_engine is None else None
+    key = {"version": 5, "sha256": digest.hexdigest(), "ocr": ocr_mode, "crops": save_crops, "max_pages": max_pages,
+           "backend": "pdftotext" if fallback else "native"}
     cached = folder / "document.json"
     if cached.is_file():
         try:
@@ -492,7 +607,8 @@ def _parse_pdf_cached(path, folder, ocr_mode, save_crops, max_pages):
                     return doc
         except (ValueError, OSError):
             pass
-    doc = run_parse_pipeline(path, folder, ocr_mode=ocr_mode, save_crops=save_crops, max_pages=max_pages)
+    doc = (_read_poppler_text(path, fallback, max_pages) if fallback else
+           run_parse_pipeline(path, folder, ocr_mode=ocr_mode, save_crops=save_crops, max_pages=max_pages))
     doc["parse_cache"] = key
     return doc
 
@@ -547,7 +663,9 @@ def ingest_input(
         for item in doc["blocks"] + doc.get("tables", []):
             bbox = item.get("bbox") or [0, 1, 0, 1]
             where = {"source": label}
-            if kind == ".pdf":
+            if kind == ".pdf" and item.get("extraction_method") == "pdftotext":
+                where.update(item.get("source_locator", {}))
+            elif kind == ".pdf":
                 where.update(pdf_page=item.get("page") or (item.get("pages") or [None])[0], bbox=bbox)
             elif locations:
                 where.update(locations.get(int(bbox[1]), {}))

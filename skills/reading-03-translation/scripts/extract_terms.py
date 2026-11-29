@@ -16,6 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from pdf_utils import write_json_atomic
+from material_sources import read_glossary_files
 
 PAREN_ACRONYM_RE = re.compile(
     r"\b([A-Za-z][A-Za-z0-9\-]{2,}(?:\s+[A-Za-z][A-Za-z0-9\-]{1,}){1,5})\s*\(([A-Z][A-Z0-9\-]{1,10})\)"
@@ -250,12 +251,15 @@ def main() -> int:
 
     doc_data = json.loads(Path(args.doc).read_text(encoding="utf-8"))
     custom: Dict[str, str] = {}
+    issues = []
     if args.case and Path(args.case).exists():
-        c = json.loads(Path(args.case).read_text(encoding="utf-8"))
-        if isinstance(c.get("custom_glossary"), dict):
-            custom = {str(k): str(v) for k, v in c["custom_glossary"].items()}
+        case_path = Path(args.case)
+        c = json.loads(case_path.read_text(encoding="utf-8-sig"))
+        custom, issues = read_glossary_files(case_path.parent, c, [])
 
     glossary = extract_glossary(doc_data, custom_glossary=custom, seed_path=Path(args.seed) if args.seed else None)
+    if issues:
+        glossary["uncertainties"] = issues
     write_json_atomic(Path(args.out), glossary)
     print(json.dumps({"entry_count": glossary["entry_count"], "out": str(args.out)}, ensure_ascii=False))
     return 0

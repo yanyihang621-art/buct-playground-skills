@@ -179,18 +179,11 @@ def run_translation_pipeline(
         raise ValueError("translations JSON must be a segment map or an object containing segments")
     input_root = Path(input_path)
     glossary_root = Path(case_path).parent if case_path else (input_root if input_root.is_dir() else input_root.parent)
-    file_terms, file_issues = read_glossary_files(glossary_root, case, manifest["auxiliary_files"])
+    custom, file_issues = read_glossary_files(glossary_root, case, manifest["auxiliary_files"])
     if file_issues:
         document["uncertainties"].extend(file_issues)
         if document["status"] == "success":
             document["status"] = "partial"
-    custom: Dict[str, str] = {}
-    for term_map in (file_terms, case.get("custom_glossary", {})):
-        if not isinstance(term_map, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in term_map.items()
-        ):
-            raise ValueError("Expected a mapping from source terms to nonempty target glossary terms")
-        custom.update(term_map)
     suggested = overrides.get("glossary_additions", {})
     if not isinstance(suggested, dict) or not all(isinstance(k, str) and isinstance(v, str) and v.strip()
                                                   for k, v in suggested.items()):

@@ -14,9 +14,13 @@ python3 -B scripts/finalize.py --input examples --case examples/example_case.jso
 
 [示例输入](examples/example_case.json) · [译者草稿](examples/example_draft.json) · [示例输出](examples/example_result.json)
 
+在仅装有 Poppler 的环境中，脚本可用 `pdftotext` 读取 PDF 文字层。此模式提供 PDF 的物理页码及页内文本位置。多栏阅读顺序、公式排版和图表需要对原页复核，缺少文字层的页面会单独标出。
+
 ## 换一篇论文
 
-将原材料和 `case.json` 放在输入目录，使用 `target_file` 指向论文。可用 `translation_scope` 限定章节、页码或原段号；自然语言任务放入同目录 `task.md`。案例词表使用 `{"custom_glossary":{"upper layer":"上层"}}`，也支持案例声明的外部词表。帮助信息提供各脚本选项。对于多篇材料使用不同文件标识，每个案例使用独立的工作、输出目录。
+将原材料和 `case.json` 放在输入目录，使用 `target_file` 指向论文。可用 `translation_scope` 限定章节、页码或原段号，自然语言任务放入同目录 `task.md`。每个案例使用独立的工作、输出目录。
+
+案例词表可写作 `{"custom_glossary":{"upper layer":"上层"}}`，也可提供含 `source_term` 和 `target_zh` 的条目数组，或在 `entries` 中给出数组。空词表可省略或填 `null`。外部词表可通过 `glossary_file` 或有词表角色的输入文件提供。个别条目缺失译名时，核验报告会给出词表来源和条目序号，其余有效译名仍然生效。
 
 每个待译段都有稳定 ID。草稿记录 `segment_id`、`target_text`，按需补充逐句译文、译法依据及不确定标记。大窗受预计源文及译文长度约束。跨页段的证据保留多个位置，费用与时间取决于材料和模型。扫描全文、严重损坏的公式，以及技术名词释义存在多种可能的场合需要人工回看。
 

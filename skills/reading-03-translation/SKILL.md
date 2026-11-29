@@ -24,6 +24,8 @@ python3 -B "$S/scripts/read_batch.py" --work "$W" --start 0
 
 ## 2. 按窗口写译文
 
+若准备结果出现 `text_layer_only`，可按物理页与页内文字定位。回看原 PDF 核对多栏接续、公式上下标和图表；无法读取的页面在交付中注明。
+
 从刚读到的第一窗开始翻译。按返回的 `next_start` 续读直至为空，长文用 `--plan` 看所有窗口，用 `--section Introduction` 单读某节，用 `--details` 查单项保护标记。前后文用来明确主语和指代。每一条待译 ID 对应一条草稿，写完一窗就保存。使用 `$W/drafts.json`，或把每窗独立保存在 `$W/drafts/001.json` 等文件中。
 
 ```json
