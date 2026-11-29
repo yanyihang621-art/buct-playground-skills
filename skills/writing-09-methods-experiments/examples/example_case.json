@@ -1,7 +1,7 @@
 {
   "case_id": "example_writing_09_methods_01",
   "language": "en",
-  "instructions": "Synthetic example: synthesize Methods and Experiments from config.yaml, run.sh, and train.log, resolve CLI override, and report delta over baseline.",
+  "instructions": "Synthetic example: synthesize Methods and Experiments from config.yaml, run.sh, and train_log.txt, resolve CLI override, and report delta over baseline.",
   "output_contract": {
     "type": "object",
     "required": ["case_id", "status", "methods_and_experiments", "parameter_table", "reproducibility_checklist"],

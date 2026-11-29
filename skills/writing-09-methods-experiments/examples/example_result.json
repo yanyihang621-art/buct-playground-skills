@@ -3,6 +3,6 @@
   "case_id": "example_writing_09_methods_01",
   "status": "success",
   "author_questions": [
-    {"field": "repeats", "question": "Confirm whether additional seeds beyond seed=42 were run outside train.log."}
+    {"field": "repeats", "question": "Confirm whether additional seeds beyond seed=42 were run outside train_log.txt."}
   ]
 }
