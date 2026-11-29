@@ -1,0 +1,32 @@
+{
+  "parameters": [],
+  "datasets": [
+    {
+      "name": "",
+      "version": "",
+      "splits": ""
+    }
+  ],
+  "claim_evidence": [
+    {
+      "claim": "",
+      "doc_id": "doc_01",
+      "anchor": "",
+      "quote": ""
+    }
+  ],
+  "derivations": [
+    {
+      "field": "",
+      "value": "",
+      "formula": "",
+      "inputs": []
+    }
+  ],
+  "conflicts": [],
+  "limitations": [],
+  "author_questions": [],
+  "change_records": [],
+  "uncertainties": [],
+  "artifact_names": {}
+}

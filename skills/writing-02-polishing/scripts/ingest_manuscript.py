@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import re
@@ -11,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 from export_docx import read_docx
+from pdf_utils import dehyphenate_lines
 
 
 TEXT = {".txt", ".tex", ".md", ".markdown", ".rst"}
@@ -39,51 +41,115 @@ PROSE_KEYS = {"title", "heading", "section_title", "text", "body", "paragraphs",
 PATH_KEYS = {"path", "file", "filename", "file_path", "relative_path"}
 
 
-def _decode(data):
+def _decode(data: bytes) -> str:
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return data.decode("utf-16")
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return data.decode("gb18030")
+        return data.decode("gb18030", errors="replace")
 
 
-def _pdf_pages(path):
+def _pdf_rows(path: Path, issues: list, source: str, primary: bool, parse_work_dir: Path | None = None, ocr_mode: str = "auto"):
+    """Extract column-aware reading-order paragraphs and inline tables via parse_pdf, with fallback."""
     try:
-        import fitz
-    except ImportError:
-        fitz = None
-    if fitz is not None:
-        with fitz.open(path) as document:
-            if document.needs_pass:
-                raise ValueError("Encrypted PDF requires a password.")
-            return [page.get_text("text", sort=True) for page in document]
+        from parse_pdf import run_parse_pipeline
+        stage = (parse_work_dir or path.parent / ".parsed") / hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:10]
+        doc = run_parse_pipeline(path, stage, ocr_mode=ocr_mode, save_crops=False)
+        diag = doc.get("diagnostics", {})
+        if diag.get("encrypted"):
+            issues.append({"code": "encrypted_pdf", "source": source, "blocking": primary,
+                           "message": "Encrypted PDF requires a password."})
+            return []
+        if diag.get("corrupt"):
+            issues.append({"code": "unreadable_material", "source": source, "blocking": primary,
+                           "message": "Corrupt or unreadable PDF."})
+            return []
+        for u in doc.get("uncertainties", []):
+            issues.append({
+                "code": u.get("code", "pdf_uncertainty"),
+                "source": source,
+                "pages": u.get("pages", []),
+                "blocking": False,
+                "message": u.get("message", ""),
+            })
+        tables_by_id = {t["table_id"]: t for t in doc.get("tables", []) if t.get("table_id")}
+        emitted_tables: set[str] = set()
+        rows = []
+        for blk in doc.get("blocks", []):
+            role = blk.get("role", "body")
+            page = blk.get("page")
+            anchor = blk.get("block_id") or "blk"
+            if role == "table_ref":
+                tid = blk.get("table_id")
+                tab = tables_by_id.get(tid) if tid else None
+                if tab and tid not in emitted_tables:
+                    emitted_tables.add(tid)
+                    cap = tab.get("caption") or tab.get("label")
+                    if cap:
+                        rows.append((cap, {"location": f"p.{page} ({tid} caption)", "page": page, "anchor": tid}))
+                    md = tab.get("markdown") or ""
+                    for ln in md.splitlines():
+                        if ln.strip():
+                            rows.append((ln.strip(), {"location": f"p.{page} ({tid})", "page": page, "anchor": tid}))
+                    continue
+            raw_txt = blk.get("structured_text") or blk.get("text") or ""
+            clean = dehyphenate_lines(raw_txt.splitlines())[0]
+            if role == "heading" and not clean.startswith("#"):
+                clean = "## " + clean
+            for part in clean.splitlines():
+                part = part.strip()
+                if part:
+                    rows.append((part, {"location": f"p.{page} ({anchor})", "page": page, "anchor": anchor}))
+        for tab in doc.get("tables", []):
+            tid = tab.get("table_id")
+            if tid and tid not in emitted_tables:
+                pages = tab.get("pages") or [None]
+                page = pages[0]
+                if tab.get("caption"):
+                    rows.append((tab["caption"], {"location": f"p.{page} ({tid} caption)", "page": page, "anchor": tid}))
+                for ln in (tab.get("markdown") or "").splitlines():
+                    if ln.strip():
+                        rows.append((ln.strip(), {"location": f"p.{page} ({tid})", "page": page, "anchor": tid}))
+        if rows:
+            return rows
+    except Exception as exc:
+        if "password" in str(exc).lower() or "encrypted" in str(exc).lower():
+            issues.append({"code": "encrypted_pdf", "source": source, "blocking": primary, "message": str(exc)})
+            return []
+
+    # Fallback: pypdf or pdftotext
     try:
         from pypdf import PdfReader
+        reader = PdfReader(str(path))
+        if reader.is_encrypted:
+            raise ValueError("Encrypted PDF requires a password.")
+        pages = [page.extract_text() or "" for page in reader.pages]
     except ImportError:
         tool = shutil.which("pdftotext")
         if not tool:
             raise RuntimeError("PDF requires PyMuPDF, pypdf or pdftotext.")
         result = subprocess.run([tool, "-layout", "-enc", "UTF-8", str(path), "-"],
                                 check=True, timeout=30, capture_output=True)
-        return result.stdout.decode("utf-8").removesuffix("\f").split("\f")
-    return [page.extract_text() or "" for page in PdfReader(path).pages]
+        pages = result.stdout.decode("utf-8", errors="replace").removesuffix("\f").split("\f")
+    rows = []
+    for page_no, contents in enumerate(pages, 1):
+        if not contents.strip():
+            issues.append({"code": "pdf_page_without_text", "source": source, "page": page_no,
+                           "blocking": False, "message": "Inspect the page image or use OCR."})
+        for line_no, text in enumerate(dehyphenate_lines(contents.splitlines())[0].splitlines(), 1):
+            if text.strip():
+                rows.append((text.strip(), {"location": f"p.{page_no}, line {line_no}", "page": page_no}))
+    return rows
 
 
-def _read_rows(path, issues, source, primary):
+def _read_rows(path: Path, issues: list, source: str, primary: bool, parse_work_dir: Path | None = None, ocr_mode: str = "auto"):
     suffix = path.suffix.lower()
     try:
         if suffix == ".docx":
             return read_docx(path)
         if suffix == ".pdf":
-            rows = []
-            for page, contents in enumerate(_pdf_pages(path), 1):
-                if not contents.strip():
-                    issues.append({"code": "pdf_page_without_text", "source": source, "page": page,
-                                   "blocking": primary, "message": "Inspect the page image or use OCR."})
-                for line, text in enumerate(contents.splitlines(), 1):
-                    rows.append((text, {"location": f"page {page}, line {line}", "page": page}))
-            return rows
+            return _pdf_rows(path, issues, source, primary, parse_work_dir=parse_work_dir, ocr_mode=ocr_mode)
         text = _decode(path.read_bytes())
         if "\x00" in text:
             raise ValueError("Undecodable or binary input.")
@@ -113,8 +179,7 @@ def _term_pairs(config):
                 yield item[0], item[1]
             if not isinstance(item, dict):
                 continue
-            target = next((item[k] for k in TERM_TO
-                           if isinstance(item.get(k), str)), "")
+            target = next((item[k] for k in TERM_TO if isinstance(item.get(k), str)), "")
             variants = item.get("variants", [])
             variants = variants if isinstance(variants, list) else [variants]
             for k in TERM_FROM:
@@ -160,8 +225,7 @@ def _resolve(root, value):
     """Resolve mounted /input paths and relative paths inside the input tree."""
     if not isinstance(value, str) or not value.strip() or "\n" in value or "\0" in value:
         return None
-    name = value.replace("\\", "/")
-    name = name.removeprefix("/input/")
+    name = value.replace("\\", "/").removeprefix("/input/")
     try:
         path = (root / name).resolve()
         if path.is_relative_to(root) and path.is_file():
@@ -180,7 +244,7 @@ def _inline(value, pointer):
     if isinstance(value, dict):
         keyed_sections = pointer.rsplit("/", 1)[-1] in {"sections", "chapters", "paragraphs"}
         for key, part in value.items():
-            if key in PROSE_KEYS or keyed_sections and key not in {"id", "section_id", "metadata", "instructions"}:
+            if key in PROSE_KEYS or (keyed_sections and key not in {"id", "section_id", "metadata", "instructions"}):
                 escaped = str(key).replace("~", "~0").replace("/", "~1")
                 yield from _inline(part, f"{pointer}/{escaped}")
 
@@ -212,7 +276,7 @@ def _case_items(obj, ptr="case.json#", root=False, role_hint="", material_map=Fa
             yield "path", ref, value
         elif k in PATH_KEYS:
             yield ("path" if ROLE_DRAFT.search(role) else "asset"), ref, value
-        elif k in DRAFT_KEYS or k in {"text", "body", "content"} and isinstance(value, str):
+        elif k in DRAFT_KEYS or (k in {"text", "body", "content"} and isinstance(value, str)):
             if isinstance(value, dict) and PATH_KEYS.intersection(value):
                 yield from _case_items(value, ref, role_hint="manuscript")
             elif isinstance(value, list) and any(isinstance(v, dict) and PATH_KEYS.intersection(v) for v in value):
@@ -234,7 +298,21 @@ def _case_items(obj, ptr="case.json#", root=False, role_hint="", material_map=Fa
             yield from _case_items(value, ref, role_hint=k, material_map=True)
 
 
-def load_materials(input_dir: Path, case: dict, sources: list[str] | None = None):
+def _rank_draft_candidate(name: str, path: Path) -> tuple:
+    """Rank candidate files when multiple non-reference documents exist without explicit --source."""
+    ext_score = {".docx": 4, ".md": 3, ".markdown": 3, ".tex": 3, ".txt": 2, ".rst": 2, ".pdf": 1}.get(path.suffix.lower(), 0)
+    role_score = 1 if ROLE_DRAFT.search(name) else 0
+    return (role_score, ext_score, path.stat().st_size if path.exists() else 0)
+
+
+def load_materials(
+    input_dir: Path,
+    case: dict,
+    sources: list[str] | None = None,
+    *,
+    parse_work_dir: Path | None = None,
+    ocr_mode: str = "auto",
+):
     root = Path(input_dir).resolve()
     files = {p.relative_to(root).as_posix(): p for p in sorted(root.rglob("*"))
              if p.is_file() and p.resolve().is_relative_to(root) and not p.is_symlink()
@@ -298,8 +376,6 @@ def load_materials(input_dir: Path, case: dict, sources: list[str] | None = None
     for item in _case_items(case, root=True):
         consume(*item)
 
-    # Structured draft files are common material bundles. Unwrap only recognized
-    # prose fields so instructions, IDs and expected outputs cannot become text.
     for label, path in files.items():
         if path.suffix.lower() != ".json" or ROLE_CONTEXT.search(label) or label in refs:
             continue
@@ -352,9 +428,18 @@ def load_materials(input_dir: Path, case: dict, sources: list[str] | None = None
             def order(name):
                 return tuple(int(s) if s.isdigit() else s.lower() for s in re.split(r"(\d+)", name))
             selected = sorted(named, key=order)
-        elif candidates:
-            issues.append({"code": "ambiguous_manuscripts", "candidates": named or candidates,
-                           "message": "Use the task to select one or more --source paths.", "blocking": True})
+        elif named or candidates:
+            pool = named or candidates
+            best = max(pool, key=lambda n: _rank_draft_candidate(n, files[n]))
+            selected = [best]
+            issues.append({
+                "code": "multiple_manuscript_candidates",
+                "selected": best,
+                "candidates": pool,
+                "blocking": False,
+                "message": f"Selected '{best}' automatically; pass --source to choose another candidate if needed.",
+            })
+
     selected = list(dict.fromkeys(selected))
     lines, mapping, formats = [], [], []
     for name in selected:
@@ -370,7 +455,7 @@ def load_materials(input_dir: Path, case: dict, sources: list[str] | None = None
             if p.suffix.lower() not in MANUSCRIPT:
                 issues.append({"code": "unsupported_manuscript", "source": name, "blocking": True})
                 continue
-            rows = _read_rows(p, issues, name, True)
+            rows = _read_rows(p, issues, name, True, parse_work_dir=parse_work_dir, ocr_mode=ocr_mode)
         if not rows:
             continue
         formats.append(fmt)
@@ -384,7 +469,7 @@ def load_materials(input_dir: Path, case: dict, sources: list[str] | None = None
     for name, path in files.items():
         if name in selected or path.suffix.lower() not in MANUSCRIPT | CONTEXT:
             continue
-        rows = _read_rows(path, issues, name, False)
+        rows = _read_rows(path, issues, name, False, parse_work_dir=parse_work_dir, ocr_mode=ocr_mode)
         body = "\n".join(line for line, _ in rows)
         add_context(name, body)
         if name in glossary_files or GLOSSARY_ROLE.search(name):
@@ -403,4 +488,4 @@ def load_materials(input_dir: Path, case: dict, sources: list[str] | None = None
     text = "\n".join(lines) + ("\n" if trailing_newline else "")
     return {"text": text, "is_latex": fmt == "tex", "format": fmt, "line_map": mapping,
             "sources": selected, "context": context, "glossary": terms,
-            "glossary_overrides": overrides, "warnings": issues}
+            "glossary_overrides": overrides, "warnings": issues, "all_files": list(files.keys())}

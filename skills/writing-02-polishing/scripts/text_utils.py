@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared I/O, invariant token extraction, hedging/causality classifiers, and style loader."""
+"""Shared I/O, invariant token extraction, normalized quantities, and style loader."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -14,9 +15,6 @@ from typing import Any, Dict, List, Optional
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
 
-# Match long structured items first so a citation year or equation coefficient is
-# compared within its source expression. The last alternative catches unitless
-# sample counts, signed values, thresholds, uncertainties, and percentages.
 _NUMBER = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
 _UNIT = (
     r"(?:wt\.?\s*%|mol\s*%|vol\.?\s*%|[%‰％]|°[CF]|℃|"
@@ -43,6 +41,12 @@ INVARIANT_PATTERNS: List[re.Pattern[str]] = [
     _QUANTITY,
 ]
 
+_CROSSREF_RE = re.compile(
+    r"^(?:figs?\.|figures?|tables?|tabs?\.|eqs?\.|equations?|sections?|appendix|图|表|式)\s*",
+    re.I,
+)
+_NUMERIC_HEAD_RE = re.compile(r"^[<>≤≥≈~±=+−.\d-]")
+
 
 def write_text_lf(path: Path, text: str) -> None:
     """Atomically write UTF-8 text with LF newlines."""
@@ -66,28 +70,53 @@ def write_json_atomic(path: Path, data: Any) -> None:
 
 def load_style_profiles(path: Optional[Path] = None) -> Dict[str, Any]:
     p = path or (SKILL_DIR / "schemas" / "style_profiles.yaml")
-    if not p.exists():
-        return {}
-    raw = p.read_text(encoding="utf-8")
-    try:
-        import yaml  # type: ignore
+    if p.exists():
+        raw = p.read_text(encoding="utf-8")
+        try:
+            import yaml  # type: ignore
 
-        data = yaml.safe_load(raw)
-        if isinstance(data, dict):
-            return data
-    except Exception:
-        pass
+            data = yaml.safe_load(raw)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
     return {
-        "banned_colloquial_or_hype_en": ["a lot of", "lots of", "more and more", "needless to say", "pretty good", "revolutionary breakthrough"],
-        "banned_colloquial_or_hype_zh": ["众所周知", "毋庸置疑", "不言而喻", "划时代突破", "彻底解决"],
+        "banned_colloquial_or_hype_en": [
+            "a lot of", "lots of", "kind of", "sort of", "pretty good",
+            "very obvious", "very clear", "more and more", "in a word",
+            "needless to say", "epoch-making", "revolutionary breakthrough",
+            "earth-shattering", "undoubtedly proves", "totally solves",
+        ],
+        "banned_colloquial_or_hype_zh": [
+            "众所周知", "毋庸置疑", "不言而喻", "显而易见",
+            "国际领先", "划时代突破", "彻底解决", "非常完美",
+        ],
         "hedging_tiers": {
-            "tentative": ["may", "might", "could", "suggest", "suggests", "indicate", "indicates", "likely", "可能", "提示", "倾向于"],
-            "moderate": ["show", "shows", "demonstrate", "demonstrates", "support", "表明", "显示", "支持"],
-            "strong_absolute": ["prove", "proves", "proved", "definitely", "undoubtedly", "always", "证明", "毫无疑问", "绝对"],
+            "tentative": [
+                "may", "might", "could", "suggest", "suggests", "suggested",
+                "indicate", "indicates", "likely", "appear to", "plausible",
+                "tend to", "可能", "或许", "提示", "倾向于", "初步表明",
+            ],
+            "moderate": [
+                "show", "shows", "showed", "demonstrate", "demonstrates",
+                "support", "supports", "consistent with", "observed",
+                "表明", "显示", "支持", "观测到",
+            ],
+            "strong_absolute": [
+                "prove", "proves", "proved", "definitely", "undoubtedly",
+                "always", "certainly", "must be", "证明", "毫无疑问", "必然", "绝对",
+            ],
         },
         "relation_markers": {
-            "correlational": ["correlated with", "associated with", "accompanied by", "相关", "伴随"],
-            "causal": ["caused", "causes", "lead to", "leads to", "result in", "results in", "导致", "引起"],
+            "correlational": [
+                "correlated with", "associated with", "coincided with",
+                "accompanied by", "相关", "呈正相关", "呈负相关", "伴随",
+            ],
+            "causal": [
+                "caused", "causes", "lead to", "leads to", "led to",
+                "result in", "results in", "resulted in", "drive", "drives",
+                "induce", "induces", "attributable to", "导致", "引起", "诱发", "归因于",
+            ],
         },
     }
 
@@ -98,7 +127,7 @@ def extract_protected_tokens(text: str) -> List[str]:
     spans: List[tuple[int, str]] = []
 
     def _overlaps(s: int, e: int) -> bool:
-        return any(not (e <= os or s >= oe) for os, oe in occupied)
+        return any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied)
 
     for pat in INVARIANT_PATTERNS:
         for m in pat.finditer(text):
@@ -110,10 +139,44 @@ def extract_protected_tokens(text: str) -> List[str]:
     return [tok for _, tok in spans]
 
 
+def normalize_quantity(token: str) -> str:
+    """Normalize typography-only differences in numbers, signs, and units."""
+    s = unicodedata.normalize("NFKC", token.strip())
+    s = s.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+    s = s.replace("\u00b5", "\u03bc").replace("℃", "°C").replace("％", "%")
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def fact_key(token: str) -> str:
+    """Canonical comparison key for protected tokens (quantities, citations, cross-refs, formulas)."""
+    t = token.strip()
+    if _NUMERIC_HEAD_RE.match(t):
+        return normalize_quantity(t)
+    if _CROSSREF_RE.match(t):
+        norm = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", t)).strip()
+        norm = re.sub(r"^(?:Figs?\.|Figures?)", "Fig.", norm, flags=re.I)
+        norm = re.sub(r"^(?:Tabs?\.|Tables?)", "Table", norm, flags=re.I)
+        norm = re.sub(r"^(?:Eqs?\.|Equations?)", "Eq.", norm, flags=re.I)
+        norm = re.sub(r"^Sections?", "Section", norm, flags=re.I)
+        return norm
+    return unicodedata.normalize("NFKC", t)
+
+
+def is_numeric_token(token: str) -> bool:
+    """Return True if protected token represents a quantitative value rather than a citation/cross-ref."""
+    t = token.strip()
+    if t.startswith(("[", "(", "\\", "http://", "https://", "10.")):
+        return False
+    if _CROSSREF_RE.match(t):
+        return False
+    return bool(re.search(r"\d", t) and _NUMERIC_HEAD_RE.match(t))
+
+
 def classify_hedge_tier(text: str, profiles: Dict[str, Any]) -> str:
     tiers = profiles.get("hedging_tiers", {})
     low = text.lower()
-    # Strip citations/equations when checking verbs/hedges
     for tier_name in ("tentative", "strong_absolute", "moderate"):
         for kw in tiers.get(tier_name, []):
             if any("\u4e00" <= c <= "\u9fff" for c in kw):

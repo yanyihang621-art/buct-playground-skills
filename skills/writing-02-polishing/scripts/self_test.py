@@ -1,242 +1,375 @@
 #!/usr/bin/env python3
-"""Self-contained synthetic test suite & baseline comparison for writing-02-polishing."""
+"""Self-test suite for writing-02-polishing v5."""
 
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from build_polish_result import run_polishing_pipeline
-from segment_and_guard import segment_and_guard_manuscript
+from finalize import run_finalize
+from prepare import run_prepare
 from text_utils import write_json_atomic, write_text_lf
-from verify_polish import language_diagnostics, verify_polish
 
 
-def _setup_p1_journal_en(d: Path) -> Path:
-    d.mkdir(parents=True, exist_ok=True)
-    ms = """# Abstract
+def _read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
-More and more researchers studied Cu-ZnO-Al2O3 catalysts [1].
 
-As is known to all, catalytic selectivity reached 91.8% at 573 K with turnover frequency (TOF) of 0.42 s^-1 (Smith et al., 2024).
+def _run_case(base: Path, name: str, files: dict, case_obj: dict, edits_obj=None, draft_txt=None, answer_obj=None, formats=None):
+    in_d = base / name / "in"
+    wk_d = base / name / "work"
+    out_d = base / name / "out"
+    in_d.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        p = in_d / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            p.write_bytes(content)
+        else:
+            write_text_lf(p, content)
+    write_json_atomic(in_d / "case.json", case_obj)
+    meta = run_prepare(in_d, in_d / "case.json", wk_d, out_d)
+    skel = _read_json(out_d / "result.json")
 
-The results shows that carbon monoxide poisoning was not observed in Fig. 1.
+    edits_p = None
+    if edits_obj is not None:
+        edits_p = wk_d / "edits.json"
+        write_json_atomic(edits_p, edits_obj)
+    draft_p = None
+    if draft_txt is not None:
+        draft_p = wk_d / "polished_draft.md"
+        write_text_lf(draft_p, draft_txt)
+    ans_p = None
+    if answer_obj is not None:
+        ans_p = wk_d / "answer.json"
+        write_json_atomic(ans_p, answer_obj)
 
-In order to investigate the kinetic barrier, the reaction rate follows $r = k [CO_2]$.
+    rc = run_finalize(
+        in_d / "case.json", wk_d, out_d,
+        edits_path=edits_p, draft_path=draft_p, answer_path=ans_p, formats=formats,
+    )
+    res = _read_json(out_d / "result.json")
+    val = _read_json(wk_d / "validation_report.json")
+    return {"rc": rc, "meta": meta, "skeleton": skel, "result": res, "validation": val, "out": out_d, "work": wk_d}
 
-High dispersion may suggest improved active-site stability, which was associated with lower sintering.
-"""
+
+def test_1_sparse_edits_and_early_skeleton(base: Path):
+    draft = (
+        "# Abstract\n\n"
+        "| Metric | Value |\n"
+        "|---|---|\n"
+        "| F1 | 92.4% |\n\n"
+        "The paired measurements was repeatable at 8 Hz (Table 1).\n"
+        "The baseline model retained stable accuracy across five folds [3].\n"
+    )
     case = {
-        "case_id": "p1_journal_article_en",
-        "register": "journal_article",
-        "manuscript_file": "draft.md",
-        "custom_glossary": {"catalytic selectivity": "catalytic selectivity", "Cu-ZnO-Al2O3": "Cu-ZnO-Al2O3"},
+        "case_id": "t1_sparse",
+        "register": "abstract",
+        "output_contract": {"type": "object", "required": ["case_id", "status", "polished_manuscript"]},
     }
-    write_text_lf(d / "draft.md", ms)
-    cp = d / "case.json"
-    write_json_atomic(cp, case)
-    return cp
+    res1 = _run_case(base, "t1_prep", {"draft.md": draft}, case, edits_obj={"sentences": []})
+    assert res1["skeleton"]["case_id"] == "t1_sparse"
+    assert res1["skeleton"]["status"] == "partial"
+
+    guarded = _read_json(res1["work"] / "guarded_sentences.json")
+    target_sid = next(s["sent_id"] for s in guarded["sentences"] if "was repeatable" in s["source_text"])
+    edits = {
+        "sentences": [{
+            "sent_id": target_sid,
+            "polished_text": "The paired measurements were repeatable at 8 Hz (Table 1).",
+            "edit_type": "grammar:agreement",
+            "rationale": "Plural subject 'measurements' takes 'were'.",
+        }]
+    }
+    res = _run_case(base, "t1", {"draft.md": draft}, case, edits_obj=edits)
+    assert res["rc"] == 0, res["validation"]
+    assert res["result"]["status"] in ("completed", "success")
+    assert "were repeatable at 8 Hz (Table 1)." in res["result"]["polished_manuscript"]
+    assert "|---|---|" in res["result"]["polished_manuscript"]
+    return {"passed": True, "edited_count": res["validation"]["edited_count"]}
 
 
-def _setup_p2_latex_fragment(d: Path) -> Path:
-    d.mkdir(parents=True, exist_ok=True)
-    tex = r"""\section{Introduction}
-In a word, a lot of catalyst samples showed pretty good stability under 3.0 MPa~\cite{zhang2024}.
-\begin{equation}
-  r = k \, p_{\mathrm{CO_2}} \label{eq:1}
-\end{equation}
-The adsorption energy did not exceed -1.35 eV.
-"""
-    case = {"case_id": "p2_latex_fragment_protection", "register": "journal_article", "manuscript_file": "sec1.tex"}
-    write_text_lf(d / "sec1.tex", tex)
-    cp = d / "case.json"
-    write_json_atomic(cp, case)
-    return cp
+def test_2_zero_false_positive_benign_polishing(base: Path):
+    draft = (
+        "# Results\n\n"
+        "The Support Vector Machine (SVM) achieved 88.5% accuracy (Table 1) [3].\n"
+        "Also support vector machines (SVM) converged rapidly.\n"
+        "More and more studies can make better predictions due to the fact that pre-training helps.\n"
+        "本研究不仅提升了准确率，而且保持了低方差（图 1）。\n"
+        "The results shows that higher temperature may increase yield.\n"
+    )
+    case = {"case_id": "t2_benign", "register": "journal_article"}
+    prep = _run_case(base, "t2_prep", {"draft.md": draft}, case, edits_obj={"sentences": []})
+    guarded = _read_json(prep["work"] / "guarded_sentences.json")
+    sids = {s["sent_id"]: s["source_text"] for s in guarded["sentences"] if s["role"] == "prose"}
+    edits_list = []
+    for sid, txt in sids.items():
+        if "achieved 88.5%" in txt:
+            edits_list.append({
+                "sent_id": sid,
+                "polished_text": "As shown in Table 1, the Support Vector Machine (SVM) achieved 88.5% accuracy [3].",
+                "edit_type": "style:flow",
+                "rationale": "Front the table reference cleanly while retaining exact metric and citation.",
+            })
+        elif "More and more" in txt:
+            edits_list.append({
+                "sent_id": sid,
+                "polished_text": "An increasing number of studies improve predictions because pretraining helps.",
+                "edit_type": "register:concision",
+                "rationale": "Replace conversational 'More and more', 'can make better', and wordy 'due to the fact that'.",
+            })
+        elif "不仅提升" in txt:
+            edits_list.append({
+                "sent_id": sid,
+                "polished_text": "本研究不仅显著提高了准确率，而且维持了较低方差（图 1）。",
+                "edit_type": "style:academic_zh",
+                "rationale": "Use formal Chinese academic phrasing while keeping Figure 1 reference and negation-free structure.",
+            })
+        elif "results shows" in txt:
+            edits_list.append({
+                "sent_id": sid,
+                "polished_text": "The results indicate that higher temperature may increase yield.",
+                "edit_type": "grammar:agreement",
+                "rationale": "Fix plural verb agreement and refine 'shows' to 'indicate'.",
+                "uncertain": True,
+            })
+    res = _run_case(
+        base, "t2", {"draft.md": draft}, case,
+        edits_obj={"sentences": edits_list, "uncertainties": [{"code": "author_review", "message": "Confirm temperature range."}]},
+    )
+    assert res["rc"] == 0, res["validation"]
+    assert res["validation"]["must_fix"] == [], res["validation"]["must_fix"]
+    # Honest author query must NOT poison status to partial!
+    assert res["result"]["status"] in ("completed", "success"), res["result"]["status"]
+    # Singular/plural SVM must NOT raise acronym_expansion_conflict
+    gls = _read_json(res["work"] / "glossary.json")
+    assert not any(c.get("code") == "acronym_expansion_conflict" for c in gls.get("conflicts", [])), gls["conflicts"]
+    return {"passed": True, "must_fix": 0, "warnings": res["validation"]["warnings_count"]}
 
 
-def _setup_p3_zh_grant(d: Path) -> Path:
-    d.mkdir(parents=True, exist_ok=True)
-    zh = """# 立项依据
+def test_3_adversarial_fault_injections(base: Path):
+    draft = (
+        "Group A and Group B achieved 82.1% and 91.4% accuracy, respectively.\n"
+        "Sleep deprivation was associated with higher cortisol in 40 patients [1].\n"
+        "The catalyst may improve selectivity.\n"
+        "The baseline did not converge under 10 mM NaCl.\n"
+        "Use hyper-parameter tuning with random forest.\n"
+    )
+    case = {"case_id": "t3_adv", "custom_glossary": {"random forest": "Random Forest"}}
+    prep = _run_case(base, "t3_prep", {"draft.md": draft}, case, edits_obj={"sentences": []})
+    guarded = _read_json(prep["work"] / "guarded_sentences.json")
+    prose = [s for s in guarded["sentences"] if s["role"] == "prose"]
 
-众所周知，二氧化碳催化加氢工艺具有重要的战略意义 [1]。
+    cases = [
+        ("mutated_number", prose[0]["sent_id"], "Group A and Group B achieved 82.5% and 91.4% accuracy, respectively.", "clarity", "Refine wording.", "protected_items_changed"),
+        ("dropped_citation", prose[1]["sent_id"], "Sleep deprivation was associated with higher cortisol in 40 patients.", "concision", "Tighten sentence.", "protected_items_changed"),
+        ("swapped_respectively", prose[0]["sent_id"], "Group B and Group A achieved 82.1% and 91.4% accuracy, respectively.", "clarity", "Reorder group names.", "paired_entities_swapped_at_unchanged_values"),
+        ("corr_to_causal", prose[1]["sent_id"], "Sleep deprivation caused higher cortisol in 40 patients [1].", "clarity", "Simplify verb.", "claim_strength_or_relation_changed"),
+        ("tentative_to_abs", prose[2]["sent_id"], "The catalyst proves higher selectivity.", "register", "Strengthen claim.", "claim_strength_or_relation_changed"),
+        ("polarity_flip", prose[3]["sent_id"], "The baseline converged under 10 mM NaCl.", "clarity", "Remove negative.", "polarity_reversed_or_dropped"),
+        ("locked_glossary", prose[4]["sent_id"], "Use hyperparameter tuning with random forest.", "terminology", "Fix hyphen.", "noncanonical_variant"),
+        ("generic_reason", prose[4]["sent_id"], "Use hyperparameter tuning with Random Forest.", "polish", "polish", "changed_sentence_needs_specific_type_and_rationale"),
+    ]
+    caught = {}
+    for tag, sid, pol, etype, rat, expected_reason in cases:
+        r = _run_case(base, f"t3_{tag}", {"draft.md": draft}, case, edits_obj={
+            "sentences": [{"sent_id": sid, "polished_text": pol, "edit_type": etype, "rationale": rat}]
+        })
+        reasons = {m.get("reason") for m in r["validation"]["must_fix"]}
+        assert r["rc"] == 1 and expected_reason in reasons, f"{tag}: expected {expected_reason}, got {reasons}"
+        caught[tag] = expected_reason
+    return {"passed": True, "caught_count": len(caught)}
 
-本项目拟开发的Cu-ZnO-Al2O3催化剂在573 K下表现出较为优异的催化选择性（91.8%），有效避免了划时代突破式的副反应失活。
 
-毋庸置疑，现有反应装置在工况原位表征方面仍未完全实现高时空产率 [2]。
-"""
-    case = {"case_id": "p3_bilingual_zh_grant_proposal", "register": "grant_proposal", "manuscript_file": "grant.md"}
-    write_text_lf(d / "grant.md", zh)
-    cp = d / "case.json"
-    write_json_atomic(cp, case)
-    return cp
+def test_4_direct_polished_draft_mode(base: Path):
+    draft = "# Intro\n\nThe experiments shows clear improvements.\n\nWe used 100 epochs.\n"
+    polished = "# Intro\n\nThe experiments show clear improvements.\n\nWe used 100 epochs.\n"
+    res = _run_case(base, "t4_draft", {"draft.md": draft}, {"case_id": "t4"}, draft_txt=polished)
+    assert res["rc"] == 0, res["validation"]
+    assert "The experiments show clear improvements." in res["result"]["polished_text"]
+    assert res["validation"]["edited_count"] == 1
+    return {"passed": True}
 
 
-def _setup_p4_glossary_conflict(d: Path) -> Path:
-    d.mkdir(parents=True, exist_ok=True)
-    md = "Turnover frequency (TOF) was measured at 573 K.\n"
+def test_5_bilingual_and_translation_fact_check(base: Path):
+    draft = "The reaction reached 95.2% yield at 350 K [1].\n"
+    case = {"case_id": "t5_bi", "bilingual_required": True}
+    prep = _run_case(base, "t5_prep", {"draft.md": draft}, case, edits_obj={"sentences": []})
+    sid = _read_json(prep["work"] / "guarded_sentences.json")["sentences"][0]["sent_id"]
+
+    ok = _run_case(base, "t5_ok", {"draft.md": draft}, case, edits_obj={
+        "sentences": [{
+            "sent_id": sid,
+            "polished_text": "The reaction achieved a 95.2% yield at 350 K [1].",
+            "edit_type": "register:verb",
+            "rationale": "Prefer 'achieved' for yield reporting.",
+            "translation": "该反应在 350 K 下获得了 95.2% 的产率 [1]。",
+        }]
+    })
+    assert ok["rc"] == 0, ok["validation"]
+
+    bad = _run_case(base, "t5_bad", {"draft.md": draft}, case, edits_obj={
+        "sentences": [{
+            "sent_id": sid,
+            "polished_text": "The reaction achieved a 95.2% yield at 350 K [1].",
+            "edit_type": "register:verb",
+            "rationale": "Prefer 'achieved' for yield reporting.",
+            "translation": "该反应在 450 K 下获得了 95.2% 的产率 [1]。",
+        }]
+    })
+    assert bad["rc"] == 1 and any(m.get("code") == "translation_numeric_values" for m in bad["validation"]["must_fix"])
+    return {"passed": True}
+
+
+def test_6_closed_contract_and_artifact_names(base: Path):
+    draft = "The model achieved 90% accuracy.\n"
     case = {
-        "case_id": "p4_conflicting_glossary_partial",
-        "register": "journal_article",
-        "manuscript_file": "ms.md",
-        "custom_glossary": {"TOF": "turnover frequency"},
-        "glossary_overrides": [{"term": "TOF", "preferred": "turnover rate"}],
+        "case_id": "t6_closed",
+        "output_contract": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["case_id", "status", "revised_manuscript", "revision_log"],
+            "properties": {
+                "case_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["success", "partial", "unable"]},
+                "revised_manuscript": {"type": "string"},
+                "revision_log": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["sent_id", "before", "after", "reason"],
+                        "properties": {
+                            "sent_id": {"type": "string"},
+                            "before": {"type": "string"},
+                            "after": {"type": "string"},
+                            "reason": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        },
     }
-    write_text_lf(d / "ms.md", md)
-    cp = d / "case.json"
-    write_json_atomic(cp, case)
-    return cp
+    prep = _run_case(base, "t6_prep", {"draft.md": draft}, case, edits_obj={"sentences": []})
+    sid = _read_json(prep["work"] / "guarded_sentences.json")["sentences"][0]["sent_id"]
+    res = _run_case(base, "t6", {"draft.md": draft}, case, edits_obj={
+        "sentences": [{
+            "sent_id": sid,
+            "polished_text": "The model achieved an accuracy of 90%.",
+            "edit_type": "style:clarity",
+            "rationale": "Clarify metric phrasing while keeping 90% intact.",
+        }],
+        "artifact_names": {"polished_manuscript": "custom_revised.md"},
+    })
+    assert res["rc"] == 0, res["validation"]
+    assert set(res["result"].keys()) == {"case_id", "status", "revised_manuscript", "revision_log"}
+    assert len(res["result"]["revision_log"]) == 1
+    assert set(res["result"]["revision_log"][0].keys()) == {"sent_id", "before", "after", "reason"}
+    assert res["result"]["status"] == "success"
+    assert (res["out"] / "custom_revised.md").is_file()
+    assert (res["out"] / "polish_audit.json").is_file()
+    return {"passed": True}
 
 
-def _run_negative_qa_tests(p1: Dict[str, Any]) -> Dict[str, bool]:
-    doc = p1["polished_doc"]
-    grd = p1["guarded"]
-    gls = p1["glossary"]
+def test_7_docx_patching_and_pdf_fallback(base: Path):
+    try:
+        from docx import Document
+    except ImportError:
+        return {"passed": True, "skipped": "python-docx not installed"}
+    doc_path = base / "t7_src.docx"
+    d = Document()
+    d.add_heading("Methods", level=1)
+    d.add_paragraph("The samples was dried at 60 °C for 2 h.")
+    d.save(doc_path)
+    docx_bytes = doc_path.read_bytes()
 
-    # 1. Altered number (91.8% -> 95.0%)
-    d1 = copy.deepcopy(doc)
-    for s in d1["sentences"]:
-        if "91.8%" in s["source_text"]:
-            s["polished_text"] = s["polished_text"].replace("91.8%", "95.0%")
-            break
-    q1 = verify_polish(d1, grd, gls)
-
-    # 2. Hedge escalation ("may suggest" -> "proves")
-    d2 = copy.deepcopy(doc)
-    for s in d2["sentences"]:
-        if "may suggest" in s["source_text"]:
-            s["polished_text"] = s["polished_text"].replace("may suggest", "proves")
-            break
-    q2 = verify_polish(d2, grd, gls)
-
-    # 3. Correlational -> causal escalation ("associated with" -> "caused")
-    d3 = copy.deepcopy(doc)
-    for s in d3["sentences"]:
-        if "associated with" in s["source_text"]:
-            s["polished_text"] = s["polished_text"].replace("was associated with", "caused")
-            break
-    q3 = verify_polish(d3, grd, gls)
-
-    # 4. Dropped negation ("was not observed" -> "was observed")
-    d4 = copy.deepcopy(doc)
-    for s in d4["sentences"]:
-        if "not observed" in s["source_text"]:
-            s["polished_text"] = s["polished_text"].replace("was not observed", "was observed")
-            break
-    q4 = verify_polish(d4, grd, gls)
-
-    # 5. Dropped citation / hype phrase reintroduced
-    d5 = copy.deepcopy(doc)
-    d5["sentences"][1]["polished_text"] = d5["sentences"][1]["polished_text"].replace("[1]", "")
-    q5 = verify_polish(d5, grd, gls)
-
-    return {
-        "neg_1_altered_number_caught": (not q1["passed"]) and (not q1["checks"]["numeric_formula_citation_invariance"]),
-        "neg_2_hedge_escalation_caught": (not q2["passed"]) and (not q2["checks"]["hedging_and_causality_conservation"]),
-        "neg_3_causal_flip_caught": (not q3["passed"]) and (not q3["checks"]["hedging_and_causality_conservation"]),
-        "neg_4_dropped_negation_caught": (not q4["passed"]) and (not q4["checks"]["negation_and_scope_invariance"]),
-        "neg_5_dropped_citation_caught": (not q5["passed"]) and (not q5["checks"]["numeric_formula_citation_invariance"]),
-    }
+    case = {"case_id": "t7_docx"}
+    prep = _run_case(base, "t7_prep", {"manuscript.docx": docx_bytes}, case, edits_obj={"sentences": []})
+    guarded = _read_json(prep["work"] / "guarded_sentences.json")
+    sid = next(s["sent_id"] for s in guarded["sentences"] if "was dried" in s["source_text"])
+    res = _run_case(base, "t7", {"manuscript.docx": docx_bytes}, case, edits_obj={
+        "sentences": [{
+            "sent_id": sid,
+            "polished_text": "The samples were dried at 60 °C for 2 h.",
+            "edit_type": "grammar:agreement",
+            "rationale": "Plural subject 'samples' requires 'were'.",
+        }]
+    })
+    assert res["rc"] == 0, res["validation"]
+    assert (res["out"] / "polished_manuscript.docx").is_file()
+    return {"passed": True, "docx_size": (res["out"] / "polished_manuscript.docx").stat().st_size}
 
 
-def _editorial_regressions():
-    def check(source, target):
-        packet = segment_and_guard_manuscript(source)
-        span = packet["sentences"][0]
-        decision = {**span, "polished_text": target, "edit_type": "copyedit",
-                    "rationale": "Preserve the actor, limit and result when tightening the phrasing."}
-        return verify_polish({"sentences": [decision]}, packet, {"entries": []})
+def test_8_two_column_pdf_and_empty_input(base: Path):
+    empty = _run_case(base, "t8_empty", {}, {"case_id": "t8_empty"}, edits_obj={"sentences": []})
+    assert empty["rc"] == 1 and empty["result"]["status"] == "unable"
 
-    bound = "There were no more than 10 samples."
-    limit = "There were at most 10 samples."
-    extended = "The treatment resulted in an increase in yield."
-    simple = "The treatment increased yield."
-    rough = "The measurements was taken in two chamber."
-    smooth = "The measurements were taken in two chambers."
-    revised = check(rough, smooth)
-    unresolved = check(rough, rough)
-    return {
-        "equivalent_compound_bounds": check(bound, limit)["passed"]
-            and check("值不低于 5。", "值至少为 5。")["passed"],
-        "bound_reversal_rejected": not check(bound, "There were at least 10 samples.")["passed"],
-        "outside_negation_preserved": not check("It was not at most 10.", "It was at most 10.")["passed"],
-        "causal_nominalization_equivalent": check(extended, simple)["passed"],
-        "swapped_causal_arguments_rejected": not check(extended, "The yield increased treatment.")["passed"],
-        "causal_to_association_rejected": not check(extended, "The treatment was associated with an increase in yield.")["passed"],
-        "language_warnings_advisory": unresolved["passed"] and unresolved["metrics"]["remaining_language_flags"] == 2,
-        "language_repairs_measured": revised["passed"] and revised["metrics"]["cleared_language_flags"] == 2
-            and revised["metrics"]["remaining_language_flags"] == 0,
-        "diagnostic_offsets_match": all(rough[x["start"]:x["end"]] == x["excerpt"] for x in language_diagnostics(rough)),
-        "compound_noun_and_embedded_subject_clean": not language_diagnostics("Each of the samples is stored in two chamber types."),
-        "repetition_in_prose_only": len(language_diagnostics("Check the the method and \x60the the\x60 literal.")) == 1,
-    }
+    try:
+        import fitz  # type: ignore
+    except ImportError:
+        return {"passed": True, "skipped_pdf": True}
 
+    pdf_path = base / "t8_twocol.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((50, 70), "1 Introduction", fontsize=14)
+    page.insert_text((50, 100), "Left column first paragraph with 12.5% gain.", fontsize=10)
+    page.insert_text((50, 120), "Left column continues here cleanly.", fontsize=10)
+    page.insert_text((320, 100), "Right column second paragraph with 95% confidence.", fontsize=10)
+    page.insert_text((320, 120), "Right column concludes the section.", fontsize=10)
+    doc.save(pdf_path)
+    doc.close()
 
-def _compare_baseline(p1: Dict[str, Any]) -> Dict[str, Any]:
-    # Measure two outputs against identical source spans, terminology and verifier.
-    original = copy.deepcopy(p1["polished_doc"])
-    for row in original["sentences"]:
-        row.update(polished_text=row["source_text"], edit_type="unchanged", rationale="Verbatim input control.")
-    original["edited_count"] = 0
-    control = verify_polish(original, p1["guarded"], p1["glossary"])
-    return {
-        "comparison": "Local fixture only: verbatim input versus deterministic demo rules, same verifier.",
-        "verbatim_control": {"checks": control["checks"], "metrics": control["metrics"]},
-        "edited_output": {"checks": p1["qa_report"]["checks"], "metrics": p1["qa_report"]["metrics"]},
-        "regression_pass": p1["qa_report"]["passed"] and p1["qa_report"]["metrics"]["edited_count"] > 0,
-    }
+    res = _run_case(base, "t8_pdf", {"paper.pdf": pdf_path.read_bytes()}, {"case_id": "t8_pdf"}, edits_obj={"sentences": []})
+    txt = (res["work"] / "manuscript.txt").read_text(encoding="utf-8")
+    assert txt.index("Left column") < txt.index("Right column"), f"Column order scrambled:\n{txt}"
+    assert res["rc"] == 0
+    return {"passed": True}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run writing-02-polishing synthetic test suite.")
-    parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--compare-baseline", action="store_true")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out-dir", default=None)
     args = parser.parse_args()
 
-    root = Path(args.out_dir)
-    c1 = _setup_p1_journal_en(root / "p1" / "input")
-    r1 = run_polishing_pipeline(root / "p1" / "input", root / "p1" / "work", root / "p1" / "output", case_path=c1, demo_rules=True)
-    neg = _run_negative_qa_tests(r1)
-    p1_ok = r1["result"]["status"] == "completed" and r1["result"]["metrics"]["edited_count"] >= 3 and r1["qa_report"]["passed"] and all(neg.values())
+    tmp_ctx = None
+    if args.out_dir:
+        base = Path(args.out_dir)
+        base.mkdir(parents=True, exist_ok=True)
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="w02_self_test_")
+        base = Path(tmp_ctx.name)
 
-    c2 = _setup_p2_latex_fragment(root / "p2" / "input")
-    r2 = run_polishing_pipeline(root / "p2" / "input", root / "p2" / "work", root / "p2" / "output", case_path=c2, demo_rules=True)
-    p2_ms = Path(r2["result"]["artifacts"]["polished_manuscript"]).read_text(encoding="utf-8")
-    p2_ok = r2["result"]["status"] == "completed" and r"\cite{zhang2024}" in p2_ms and "3.0 MPa" in p2_ms
+    tests = [
+        ("test_1_sparse_edits_and_early_skeleton", test_1_sparse_edits_and_early_skeleton),
+        ("test_2_zero_false_positive_benign_polishing", test_2_zero_false_positive_benign_polishing),
+        ("test_3_adversarial_fault_injections", test_3_adversarial_fault_injections),
+        ("test_4_direct_polished_draft_mode", test_4_direct_polished_draft_mode),
+        ("test_5_bilingual_and_translation_fact_check", test_5_bilingual_and_translation_fact_check),
+        ("test_6_closed_contract_and_artifact_names", test_6_closed_contract_and_artifact_names),
+        ("test_7_docx_patching_and_pdf_fallback", test_7_docx_patching_and_pdf_fallback),
+        ("test_8_two_column_pdf_and_empty_input", test_8_two_column_pdf_and_empty_input),
+    ]
+    report = {"all_passed": True, "tests": {}}
+    for name, fn in tests:
+        try:
+            report["tests"][name] = fn(base)
+        except Exception as exc:
+            report["all_passed"] = False
+            report["tests"][name] = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
 
-    c3 = _setup_p3_zh_grant(root / "p3" / "input")
-    r3 = run_polishing_pipeline(root / "p3" / "input", root / "p3" / "work", root / "p3" / "output", case_path=c3, demo_rules=True)
-    p3_ok = r3["result"]["status"] == "completed" and r3["result"]["metrics"]["edited_count"] >= 2
-
-    c4 = _setup_p4_glossary_conflict(root / "p4" / "input")
-    r4 = run_polishing_pipeline(root / "p4" / "input", root / "p4" / "work", root / "p4" / "output", case_path=c4, demo_rules=True)
-    p4_ok = r4["result"]["status"] == "partial" and len(r4["result"]["uncertainties"]) >= 1
-
-    editorial = _editorial_regressions()
-    summary: Dict[str, Any] = {
-        "all_passed": bool(p1_ok and p2_ok and p3_ok and p4_ok and all(editorial.values())),
-        "suites": {
-            "p1_journal_article_en": {"passed": p1_ok, "metrics": r1["qa_report"]["metrics"], "negative_qa_tests": neg},
-            "p2_latex_fragment_protection": {"passed": p2_ok, "status": r2["result"]["status"]},
-            "p3_bilingual_zh_grant_proposal": {"passed": p3_ok, "metrics": r3["qa_report"]["metrics"]},
-            "p4_conflicting_glossary_partial": {"passed": p4_ok, "status": r4["result"]["status"], "uncertainties": len(r4["result"]["uncertainties"])},
-            "editorial_regressions": editorial,
-        },
-    }
-    if args.compare_baseline:
-        summary["baseline_comparison"] = _compare_baseline(r1)
-        summary["all_passed"] = summary["all_passed"] and summary["baseline_comparison"]["regression_pass"]
-
-    write_json_atomic(root / "self_test_summary.json", summary)
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0 if summary["all_passed"] else 1
+    write_json_atomic(base / "self_test_report.json", report)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if tmp_ctx is not None:
+        tmp_ctx.cleanup()
+    return 0 if report["all_passed"] else 1
 
 
 if __name__ == "__main__":

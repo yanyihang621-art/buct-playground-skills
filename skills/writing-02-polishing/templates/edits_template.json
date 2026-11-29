@@ -1,0 +1,15 @@
+{
+  "case_id": "<replace_with_case_id>",
+  "register": "journal_article",
+  "bilingual_required": false,
+  "sentences": [
+    {
+      "sent_id": "sent_0001",
+      "polished_text": "<revised sentence>",
+      "edit_type": "grammar:agreement",
+      "rationale": "<specific grammatical or stylistic justification>"
+    }
+  ],
+  "uncertainties": [],
+  "contract_values": {}
+}

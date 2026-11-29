@@ -2,48 +2,35 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Writing 09 Methods & Experiments Result",
   "type": "object",
-  "required": [
-    "schema_version",
-    "challenge_id",
-    "case_id",
-    "status",
-    "language",
-    "summary",
-    "metrics",
-    "artifacts",
-    "sources",
-    "claim_sources",
-    "change_records",
-    "uncertainties",
-    "author_questions",
-    "verification"
-  ],
+  "required": ["case_id", "status", "methods_and_experiments", "artifacts", "sources", "verification"],
   "properties": {
     "schema_version": {"type": "string"},
     "challenge_id": {"type": "string"},
-    "case_id": {"description": "Original case identifier; null when absent, with a diagnostic."},
-    "status": {"type": "string", "enum": ["completed", "partial", "refused"]},
+    "case_id": {"type": "string"},
+    "status": {"type": "string"},
     "language": {"type": "string"},
+    "task_mode": {"type": "string"},
     "summary": {"type": "string"},
+    "methods_and_experiments": {"type": "string"},
     "metrics": {"type": "object"},
-    "artifacts": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Existing files relative to the output directory."},
+    "artifacts": {"type": "object"},
     "sources": {"type": "array"},
-    "claim_sources": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["claim", "source", "locator", "quote"],
-        "properties": {
-          "claim": {"type": "string"},
-          "source": {"type": "string"},
-          "locator": {"type": "string"},
-          "quote": {"type": "string"}
-        }
-      }
-    },
+    "parameters": {"type": "array"},
+    "conflicts": {"type": "array"},
+    "claim_evidence": {"type": "array"},
+    "derivations": {"type": "array"},
     "change_records": {"type": "array"},
-    "uncertainties": {"type": "array"},
     "author_questions": {"type": "array"},
-    "verification": {"type": "object"}
+    "uncertainties": {"type": "array"},
+    "verification": {
+      "type": "object",
+      "required": ["passed", "checks", "must_fix"],
+      "properties": {
+        "passed": {"type": "boolean"},
+        "checks": {"type": "object"},
+        "must_fix": {"type": "array"},
+        "warnings_count": {"type": "integer"}
+      }
+    }
   }
 }

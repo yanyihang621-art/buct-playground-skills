@@ -1,0 +1,4 @@
+[info] PyTorch 2.3.0 on 1x NVIDIA A100 40GB
+[config] effective learning_rate=3e-4, batch_size=32, epochs=20, seed=42
+[eval] group=baseline split=test val_acc=0.891 test_acc=0.884
+[eval] group=proposed split=test val_acc=0.924 test_acc=0.916

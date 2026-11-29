@@ -1,0 +1,33 @@
+{
+  "datasets": [
+    {"name": "CIFAR-10", "version": "v1.0", "splits": "80/10/10"}
+  ],
+  "claim_evidence": [
+    {
+      "claim": "effective learning_rate = 3e-4",
+      "doc_id": "doc_03",
+      "anchor": "L2",
+      "quote": "[config] effective learning_rate=3e-4, batch_size=32, epochs=20, seed=42"
+    }
+  ],
+  "derivations": [
+    {
+      "field": "test_acc_gain",
+      "value": "0.032",
+      "formula": "0.916 - 0.884",
+      "inputs": ["0.916", "0.884"]
+    },
+    {
+      "field": "test_acc_relative_gain_pct",
+      "value": "3.62%",
+      "formula": "(0.916 - 0.884) / 0.884 * 100",
+      "inputs": ["0.916", "0.884"]
+    }
+  ],
+  "limitations": [
+    "Single random seed (42) prevents estimating cross-seed variance."
+  ],
+  "author_questions": [
+    {"field": "repeats", "question": "Confirm whether additional seeds beyond seed=42 were run outside train.log."}
+  ]
+}

@@ -1,31 +1,32 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Writing 02 Academic Polishing Result",
+  "title": "Writing 02 Polish Result",
   "type": "object",
-  "required": [
-    "schema_version",
-    "challenge_id",
-    "case_id",
-    "status",
-    "register",
-    "summary",
-    "metrics",
-    "artifacts",
-    "change_records",
-    "uncertainties",
-    "verification"
-  ],
+  "required": ["case_id", "status", "polished_text", "artifacts", "change_records", "uncertainties", "verification"],
   "properties": {
     "schema_version": {"type": "string"},
     "challenge_id": {"type": "string"},
     "case_id": {"type": "string"},
-    "status": {"type": "string", "enum": ["completed", "partial", "refused"]},
+    "status": {"type": "string"},
     "register": {"type": "string"},
     "summary": {"type": "string"},
+    "polished_text": {"type": "string"},
     "metrics": {"type": "object"},
     "artifacts": {"type": "object"},
+    "sources": {"type": "array"},
     "change_records": {"type": "array"},
+    "source_map": {"type": "array"},
+    "glossary": {"type": "object"},
     "uncertainties": {"type": "array"},
-    "verification": {"type": "object"}
+    "verification": {
+      "type": "object",
+      "required": ["passed", "checks", "must_fix"],
+      "properties": {
+        "passed": {"type": "boolean"},
+        "checks": {"type": "object"},
+        "must_fix": {"type": "array"},
+        "warnings_count": {"type": "integer"}
+      }
+    }
   }
 }

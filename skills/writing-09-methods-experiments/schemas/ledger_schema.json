@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Writing 09 Evidence Ledger",
+  "type": "object",
+  "properties": {
+    "status": {"type": "string", "enum": ["success", "completed", "partial", "unable"]},
+    "parameters": {"type": "array"},
+    "datasets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "version": {"type": "string"},
+          "splits": {"type": "string"}
+        }
+      }
+    },
+    "claim_evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["quote"],
+        "properties": {
+          "claim": {"type": "string"},
+          "doc_id": {"type": "string"},
+          "anchor": {"type": "string"},
+          "quote": {"type": "string"}
+        }
+      }
+    },
+    "derivations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["field", "value", "formula"],
+        "properties": {
+          "field": {"type": "string"},
+          "value": {},
+          "formula": {"type": "string"},
+          "inputs": {"type": "array"}
+        }
+      }
+    },
+    "conflicts": {"type": "array"},
+    "limitations": {"type": "array"},
+    "author_questions": {"type": "array"},
+    "change_records": {"type": "array"},
+    "uncertainties": {"type": "array"},
+    "artifact_names": {"type": "object"}
+  }
+}

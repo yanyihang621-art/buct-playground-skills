@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Writing 02 Sparse Edits Manifest",
+  "type": "object",
+  "properties": {
+    "case_id": {"type": "string"},
+    "register": {"type": "string"},
+    "bilingual_required": {"type": "boolean"},
+    "status": {"type": "string", "enum": ["completed", "success", "partial", "unable"]},
+    "sentences": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["sent_id", "polished_text"],
+        "properties": {
+          "sent_id": {"type": "string"},
+          "source_text": {"type": "string"},
+          "polished_text": {"type": "string"},
+          "edit_type": {"type": "string"},
+          "rationale": {"type": "string"},
+          "translation": {"type": "string"},
+          "uncertain": {"type": "boolean"}
+        }
+      }
+    },
+    "uncertainties": {"type": "array"},
+    "contract_values": {"type": "object"},
+    "artifact_names": {"type": "object"}
+  }
+}

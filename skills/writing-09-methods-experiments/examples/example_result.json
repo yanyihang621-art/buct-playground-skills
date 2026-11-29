@@ -1,5 +1,8 @@
 {
-  "_example_notice": "Tutorial excerpt covering two fields. Run the README example to generate the full result and its attachments.",
-  "case_id": "tutorial-sensor",
-  "data_release": "BenchTrace release A"
+  "_example_notice": "Illustrative excerpt. Run prepare.py and finalize.py on examples/materials to produce full outputs.",
+  "case_id": "example_writing_09_methods_01",
+  "status": "success",
+  "author_questions": [
+    {"field": "repeats", "question": "Confirm whether additional seeds beyond seed=42 were run outside train.log."}
+  ]
 }

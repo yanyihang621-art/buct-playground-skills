@@ -214,3 +214,77 @@ def inspect_assignments(chapter, params, facts):
     total = matched + missing
     return errors, review, {"matched_parameter_count": matched, "comparable_parameter_count": total,
                             "parameter_prose_consistency": round(matched / total, 4) if total else None}
+
+
+def safe_eval_arithmetic(expr: str):
+    """Safely evaluate basic arithmetic (+, -, *, /, unary +/-) using ast.parse (never eval())."""
+    import ast
+    import operator
+
+    ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.USub: operator.neg,
+        ast.UAdd: operator.pos,
+    }
+
+    def _eval(node):
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return float(node.value)
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            r = _eval(node.right)
+            if isinstance(node.op, ast.Div) and r == 0:
+                raise ZeroDivisionError("division by zero")
+            return ops[type(node.op)](_eval(node.left), r)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+            return ops[type(node.op)](_eval(node.operand))
+        raise ValueError(f"Unsupported arithmetic AST node: {type(node).__name__}")
+
+    tree = ast.parse(expr.strip(), mode="eval")
+    return _eval(tree)
+
+
+def verify_derivations(derivations: list, index_store=None) -> list[dict]:
+    """Check arithmetic consistency of ledger.derivations without false positives on rounding."""
+    errors = []
+    for idx, item in enumerate(derivations or []):
+        if not isinstance(item, dict):
+            continue
+        formula = str(item.get("formula") or "").strip()
+        claimed = item.get("value")
+        if not formula or claimed is None:
+            continue
+        c_str = str(claimed).strip().rstrip("%").replace("−", "-")
+        c_dec = decimal(c_str)
+        if c_dec is None:
+            continue
+        cleaned_expr = formula.replace("−", "-").replace("×", "*").replace("÷", "/").replace("%", "")
+        if "=" in cleaned_expr:
+            cleaned_expr = cleaned_expr.split("=", 1)[0].strip()
+        try:
+            computed = safe_eval_arithmetic(cleaned_expr)
+            expected = float(c_dec)
+            tol = max(1e-4, 0.02 * max(abs(computed), abs(expected), 1.0))
+            if abs(computed - expected) > tol:
+                errors.append({
+                    "reason": "derivation_arithmetic_mismatch",
+                    "row": idx,
+                    "field": item.get("field", ""),
+                    "formula": formula,
+                    "claimed": str(claimed),
+                    "computed": round(computed, 6),
+                })
+        except Exception as exc:
+            errors.append({
+                "reason": "derivation_formula_invalid",
+                "row": idx,
+                "field": item.get("field", ""),
+                "formula": formula,
+                "detail": str(exc),
+            })
+    return errors
+
