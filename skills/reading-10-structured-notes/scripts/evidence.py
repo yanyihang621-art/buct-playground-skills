@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import difflib
+import math
 import re
 import unicodedata
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -16,7 +18,7 @@ _LIGATURES = str.maketrans({
 })
 
 _NEG_EN_RE = re.compile(
-    r"\b(?:not(?!\s+only\b)|no(?!\s+more\s+than\b)|never|neither|nor|none|nothing|nowhere|"
+    r"\b(?:not(?!\s+only\b)|not_reported|no(?!\s+more\s+than\b)|never|neither|nor|none|nothing|nowhere|"
     r"without(?!\s+(?:layer\s+|batch\s+|weight\s+)?normalization\b)|"
     r"cannot|can't|don't|doesn't|didn't|won't|wouldn't|isn't|aren't|wasn't|weren't|"
     r"fail(?:s|ed)?\s+to|lack(?:s|ed)?\s+of|absence\s+of|no\s+significant)\b",
@@ -46,26 +48,30 @@ _IGNORED_NUM_CTX_RE = re.compile(
     re.I,
 )
 
-# Physical unit extraction (case-sensitive where needed, e.g. mW vs MW, mM vs M)
+# Physical unit extraction (case-sensitive, avoiding single-letter false positives like 10k / 5m / 10s)
 _UNIT_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])([-+]?\d[\d,]*(?:\.\d+)?)\s*"
-    r"(GHz|MHz|kHz|Hz|ms|min|hrs?|s|nm|um|μm|mm|cm|m|ug|μg|mg|kg|g|kV|mV|V|mA|A|MW|kW|mW|W|GPa|MPa|kPa|Pa|atm|bar|torr|°C|℃|K|vol%|wt%|ppm|ppb|%|mM|μM|uM|M(?=\s|$)|keV|MeV|eV|kJ|MJ|J)(?![A-Za-z0-9_%℃])"
+    r"(GHz|MHz|kHz|Hz|ms|us|μs|ns|sec|min|hrs?|nm|um|μm|mm|cm|km|ug|μg|mg|kg|kV|mV|V|mA|MW|kW|mW|W|GPa|MPa|kPa|Pa|atm|bar|torr|°C|℃|K|vol%|wt%|ppm|ppb|%|mM|μM|uM|M(?=\s|$)|keV|MeV|eV|kJ|MJ|GB|MB|KB|FLOPs)(?![A-Za-z0-9_%℃])"
 )
 _UNIT_FAMILIES: Dict[str, Tuple[str, str]] = {
     "hz": ("frequency", "Hz"), "khz": ("frequency", "kHz"), "mhz": ("frequency", "MHz"), "ghz": ("frequency", "GHz"),
-    "ms": ("time", "ms"), "s": ("time", "s"), "min": ("time", "min"), "h": ("time", "h"), "hr": ("time", "h"), "hrs": ("time", "h"),
-    "nm": ("length", "nm"), "um": ("length", "um"), "μm": ("length", "um"), "mm": ("length", "mm"), "cm": ("length", "cm"), "m": ("length", "m"),
-    "ug": ("mass", "ug"), "μg": ("mass", "ug"), "mg": ("mass", "mg"), "g": ("mass", "g"), "kg": ("mass", "kg"),
+    "ms": ("time", "ms"), "us": ("time", "us"), "μs": ("time", "us"), "ns": ("time", "ns"),
+    "sec": ("time", "sec"), "min": ("time", "min"), "hr": ("time", "h"), "hrs": ("time", "h"),
+    "nm": ("length", "nm"), "um": ("length", "um"), "μm": ("length", "um"),
+    "mm": ("length", "mm"), "cm": ("length", "cm"), "km": ("length", "km"),
+    "ug": ("mass", "ug"), "μg": ("mass", "ug"), "mg": ("mass", "mg"), "kg": ("mass", "kg"),
     "mv": ("voltage", "mV"), "v": ("voltage", "V"), "kv": ("voltage", "kV"),
-    "ma": ("current", "mA"), "a": ("current", "A"),
+    "ma": ("current", "mA"),
     "mw_low": ("power", "mW"), "w": ("power", "W"), "kw": ("power", "kW"), "MW_up": ("power", "MW"),
     "pa": ("pressure", "Pa"), "kpa": ("pressure", "kPa"), "mpa": ("pressure", "MPa"), "gpa": ("pressure", "GPa"),
     "bar": ("pressure", "bar"), "atm": ("pressure", "atm"), "torr": ("pressure", "torr"),
-    "k": ("temp", "K"), "°c": ("temp", "°C"), "℃": ("temp", "°C"),
+    "K_temp": ("temp", "K"), "°c": ("temp", "°C"), "℃": ("temp", "°C"),
     "%": ("percent", "%"), "vol%": ("percent", "vol%"), "wt%": ("percent", "wt%"), "ppm": ("conc", "ppm"), "ppb": ("conc", "ppb"),
     "mm_conc": ("molarity", "mM"), "um_conc": ("molarity", "μM"), "M_conc": ("molarity", "M"),
     "ev": ("energy", "eV"), "kev": ("energy", "keV"), "mev": ("energy", "MeV"),
-    "j": ("energy", "J"), "kj": ("energy", "kJ"), "mj": ("energy", "MJ"),
+    "kj": ("energy", "kJ"), "mj": ("energy", "MJ"),
+    "kb": ("data", "KB"), "mb": ("data", "MB"), "gb": ("data", "GB"),
+    "flops": ("compute", "FLOPs"),
 }
 
 _QUOTE_KEYS = ("quote", "quote_snippet", "evidence_quote", "snippet", "evidence_text", "source_text")
@@ -457,6 +463,8 @@ def check_numbers(text: str, evidence_texts: Iterable[str]) -> List[str]:
 
 
 def _canonical_unit(unit_raw: str) -> Tuple[str, str]:
+    if unit_raw == "K":
+        return _UNIT_FAMILIES["K_temp"]
     if unit_raw == "mW":
         return _UNIT_FAMILIES["mw_low"]
     if unit_raw == "MW":
@@ -555,8 +563,10 @@ def scan_fields_evidence(
         return
 
     quote_key = next((k for k in _QUOTE_KEYS if isinstance(obj.get(k), str) and obj[k].strip()), None)
-    if quote_key is not None:
-        anchor_key = next((k for k in _ANCHOR_KEYS if isinstance(obj.get(k), str) and obj[k].strip()), None)
+    anchor_key = next((k for k in _ANCHOR_KEYS if isinstance(obj.get(k), str) and obj[k].strip()), None)
+    path_low = path.lower()
+    is_ev_ctx = (anchor_key is not None) or any(tok in path_low for tok in ("evidence", "quote", "citation", "source"))
+    if quote_key is not None and is_ev_ctx:
         anchor_val = obj[anchor_key] if anchor_key else ""
         res = verify(obj[quote_key], anchor_val, default_paper, store)
         if checks is not None:
@@ -610,9 +620,9 @@ def scan_fields_evidence(
 
     # If a dict pairs an answer/claim text field with embedded evidence quotes, audit numbers/units/negation.
     text_key = next((k for k in _TEXT_FIELD_KEYS if isinstance(obj.get(k), str) and obj[k].strip()), None)
-    if text_key and (quote_key or isinstance(obj.get("evidence"), list)):
+    if text_key and ((quote_key and is_ev_ctx) or isinstance(obj.get("evidence"), list)):
         ev_texts: List[str] = []
-        if quote_key:
+        if quote_key and is_ev_ctx:
             ev_texts.append(obj[quote_key])
         if isinstance(obj.get("evidence"), list):
             for ev in obj["evidence"]:
@@ -632,3 +642,154 @@ def scan_fields_evidence(
     for k, v in obj.items():
         if isinstance(v, (dict, list)):
             scan_fields_evidence(v, default_paper, store, multi_paper, change_records, warnings, f"{path}.{k}", checks=checks)
+
+
+def _eval_ast_node(node: ast.AST, constants: List[float]) -> Optional[float]:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, constants)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        val = float(node.value)
+        if not math.isfinite(val):
+            return None
+        constants.append(val)
+        return val
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_ast_node(node.operand, constants)
+        if operand is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return operand
+        if isinstance(node.op, ast.USub):
+            return -operand
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _eval_ast_node(node.left, constants)
+        right = _eval_ast_node(node.right, constants)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            if abs(right) < 1e-15:
+                return None
+            return left / right
+        return None
+    return None
+
+
+def _safe_eval_expr(formula: str) -> Tuple[Optional[float], List[float]]:
+    if not formula or not isinstance(formula, str):
+        return None, []
+    expr = formula.strip().split("=", 1)[0].strip() if "=" in formula and not formula.strip().startswith("=") else formula.strip()
+    expr = expr.replace("\u2212", "-").replace("\u2013", "-").replace("\u00d7", "*").replace("\u00f7", "/")
+    expr = re.sub(r"(?<=\d),(?=\d{3}\b)", "", expr)
+    expr = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1", expr)
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None, []
+    constants: List[float] = []
+    val = _eval_ast_node(tree, constants)
+    return val, constants
+
+
+def _parse_numeric_value(val: Any) -> Optional[float]:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val) if math.isfinite(float(val)) else None
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip().replace(",", "").replace("\u2212", "-").replace("\u2013", "-")
+    m = re.search(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", cleaned)
+    if not m:
+        return None
+    try:
+        out = float(m.group(0))
+        return out if math.isfinite(out) else None
+    except ValueError:
+        return None
+
+
+def verify_derived_values(
+    derived_values: Any,
+    default_paper: str,
+    store: IndexStore,
+    multi_paper: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Verify derived_values formulas via safe AST evaluation and input grounding."""
+    checks_out: List[Dict[str, Any]] = []
+    warnings_out: List[Dict[str, Any]] = []
+    if not isinstance(derived_values, list):
+        return checks_out, warnings_out
+
+    for idx, dv in enumerate(derived_values):
+        if not isinstance(dv, dict):
+            continue
+        field_name = str(dv.get("field") or f"derived[{idx}]")
+        formula = str(dv.get("formula") or "")
+        claimed_raw = dv.get("value")
+        target = _parse_numeric_value(claimed_raw)
+        calc, constants = _safe_eval_expr(formula)
+
+        ev_texts: List[str] = []
+        for inp in dv.get("inputs") or []:
+            if isinstance(inp, dict):
+                q = str(inp.get("quote") or "")
+                anc = str(inp.get("anchor") or "")
+                if q:
+                    ev_texts.append(q)
+                    vr = verify(q, anc, default_paper, store)
+                    if vr.get("block_text"):
+                        ev_texts.append(vr["block_text"])
+
+        status = "unparsed"
+        if calc is not None and target is not None:
+            tol = max(0.005, 0.01 * max(1.0, abs(target)))
+            matches = (
+                abs(calc - target) <= tol
+                or ("%" in str(claimed_raw) and abs(calc * 100.0 - target) <= tol)
+            )
+            status = "verified" if matches else "mismatch"
+            if not matches:
+                warnings_out.append({
+                    "code": "derived_value_mismatch",
+                    "context": field_name,
+                    "formula": formula,
+                    "claimed": claimed_raw,
+                    "computed": round(calc, 6),
+                })
+
+        if ev_texts and constants:
+            has_pct_scale = ("* 100" in formula or "*100" in formula or "/ 100" in formula or "/100" in formula)
+            ev_joined = " \n ".join(t for t in ev_texts if t)
+            ev_nums = set(_extract_numeric_tokens(ev_joined))
+            ev_norm = normalize_text(ev_joined)
+            missing_inputs: List[str] = []
+            for c in constants:
+                if has_pct_scale and abs(c - 100.0) < 1e-9:
+                    continue
+                cnorm = f"{abs(c):g}"
+                signed_norm = f"{c:g}"
+                if cnorm not in ev_nums and signed_norm not in ev_nums and cnorm not in ev_norm:
+                    missing_inputs.append(signed_norm)
+            if missing_inputs:
+                warnings_out.append({
+                    "code": "derived_input_not_in_evidence",
+                    "context": field_name,
+                    "formula": formula,
+                    "missing_numbers": missing_inputs,
+                })
+                if status == "verified":
+                    status = "input_ungrounded"
+
+        checks_out.append({
+            "field": field_name,
+            "formula": formula,
+            "claimed_value": claimed_raw,
+            "computed_value": round(calc, 6) if calc is not None else None,
+            "status": status,
+        })
+    return checks_out, warnings_out

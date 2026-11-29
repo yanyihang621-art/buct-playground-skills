@@ -367,6 +367,114 @@ def run_suite(out_dir: Path, write_benchmark: bool = False) -> Dict[str, Any]:
             "fixture": str(enc_pdf),
         }
 
+        # 8. v5 regressions & enhancements: prepare stdout task, derived arithmetic, secondary note status preservation, unit false-positive fix, knowledge alias check
+        import io
+        from contextlib import redirect_stdout
+        from evidence import check_units as _check_units
+
+        # 8a. prepare stdout directly includes TASK + OUTPUT CONTRACT + table hint
+        buf = io.StringIO()
+        w8 = tmp_path / "v5_work"
+        o8 = tmp_path / "v5_out"
+        with redirect_stdout(buf):
+            run_prepare(in1, in1 / "case.json", w8, o8)
+        prep_stdout = buf.getvalue()
+        prep_stdout_ok = (
+            "--- TASK ---" in prep_stdout
+            and "--- OUTPUT CONTRACT ---" in prep_stdout
+            and "tab_1" in prep_stdout
+        )
+        results["tests"]["prepare_stdout_contains_task"] = {
+            "passed": prep_stdout_ok,
+            "stdout_chars": len(prep_stdout),
+        }
+
+        # 8b. Unit check ignores 10k / 5 m / 10 s while still catching 12 Hz vs 12 kHz
+        no_fp = (
+            len(_check_units("Trained for 10k steps with a 5 m cable over 10 s.", ["Trained for 10k steps with a 5 m setup over 10 s."])) == 0
+            and len(_check_units("Measured 298 K at 12 kHz.", ["Measured 298 K at 12 Hz."])) == 1
+        )
+        results["tests"]["unit_no_false_positive_10k_5m"] = {"passed": no_fp}
+
+        # 8c. Derived arithmetic verification (pass on exact formula, flag mismatch on bad math)
+        a_drv_ok = copy.deepcopy(base_answer)
+        a_drv_ok["derived_values"] = [
+            {
+                "field": "/selectivity_delta",
+                "value": "19.8",
+                "formula": "91.8 - 72.0",
+                "inputs": [
+                    {"anchor": "tab_1", "quote": "| Cu-In2O3 | 573 | 3.0 | 91.8 | 14.2 |"},
+                    {"anchor": "tab_1", "quote": "| Cu-ZnO | 573 | 3.0 | 72.0 | 11.5 |"},
+                ],
+            }
+        ]
+        write_json_atomic(w8 / "notes.json", base_notes)
+        write_json_atomic(w8 / "answer.json", a_drv_ok)
+        run_finalize(in1 / "case.json", w8, o8)
+        ev_drv_ok = json.loads((o8 / "evidence_check.json").read_text(encoding="utf-8"))
+
+        a_drv_bad = copy.deepcopy(a_drv_ok)
+        a_drv_bad["derived_values"][0]["value"] = "25.0"
+        write_json_atomic(w8 / "answer.json", a_drv_bad)
+        run_finalize(in1 / "case.json", w8, o8)
+        ev_drv_bad = json.loads((o8 / "evidence_check.json").read_text(encoding="utf-8"))
+        bad_codes = [w.get("code") for w in ev_drv_bad.get("warnings", [])]
+        drv_passed = (
+            len(ev_drv_ok.get("derived_checks") or []) == 1
+            and ev_drv_ok["derived_checks"][0]["status"] == "verified"
+            and "derived_value_mismatch" in bad_codes
+        )
+        results["tests"]["derived_value_arithmetic_check"] = {
+            "passed": drv_passed,
+            "ok_status": ev_drv_ok.get("derived_checks", [{}])[0].get("status"),
+            "bad_detected": "derived_value_mismatch" in bad_codes,
+        }
+
+        # 8d. Secondary note unverified slip does NOT clobber valid answer.status='success'
+        w_sec = tmp_path / "sec_work"
+        o_sec = tmp_path / "sec_out"
+        run_prepare(in1, in1 / "case.json", w_sec, o_sec)
+        n_slip = copy.deepcopy(base_notes)
+        n_slip["papers"][0]["sections"][0]["points"][0]["evidence"][0]["quote"] = "nonexistent slip quote only inside notes"
+        write_json_atomic(w_sec / "notes.json", n_slip)
+        write_json_atomic(w_sec / "answer.json", base_answer)
+        run_finalize(in1 / "case.json", w_sec, o_sec)
+        res_slip = json.loads((o_sec / "result.json").read_text(encoding="utf-8"))
+        ev_slip = json.loads((o_sec / "evidence_check.json").read_text(encoding="utf-8"))
+        slip_ok = (
+            res_slip.get("status") == "success"
+            and ev_slip["counts"]["unverified"] == 1
+            and len(ev_slip.get("blocking_must_fix") or []) == 0
+        )
+        results["tests"]["status_preserved_on_secondary_note_slip"] = {
+            "passed": slip_ok,
+            "status": res_slip.get("status"),
+            "blocking_must_fix": len(ev_slip.get("blocking_must_fix") or []),
+        }
+
+        # 8e. Knowledge alias consistency warning
+        w_kn = tmp_path / "kn_work"
+        o_kn = tmp_path / "kn_out"
+        run_prepare(in1, in1 / "case.json", w_kn, o_kn)
+        n_dup = copy.deepcopy(base_notes)
+        n_dup["papers"][0]["knowledge"].append({
+            "term": "Cu-In2O3 catalyst",
+            "kind": "method",
+            "definition": "Duplicate definition under alias",
+            "aliases": ["Cu-In2O3"],
+            "evidence": [{"anchor": "p1_b09", "quote": "Water co-feeding at 10 vol% did not cause irreversible deactivation of Cu-In2O3"}],
+        })
+        write_json_atomic(w_kn / "notes.json", n_dup)
+        write_json_atomic(w_kn / "answer.json", base_answer)
+        run_finalize(in1 / "case.json", w_kn, o_kn)
+        ev_kn = json.loads((o_kn / "evidence_check.json").read_text(encoding="utf-8"))
+        kn_codes = [w.get("code") for w in ev_kn.get("warnings", [])]
+        results["tests"]["knowledge_alias_consistency"] = {
+            "passed": "duplicate_knowledge_term" in kn_codes,
+            "warnings": kn_codes,
+        }
+
     results["all_passed"] = all(t["passed"] for t in results["tests"].values())
     write_json_atomic(out_dir / "self_test_report.json", results)
 
@@ -395,6 +503,11 @@ def run_suite(out_dir: Path, write_benchmark: bool = False) -> Dict[str, Any]:
             f"| multi_format_docx_jats_csv | DOCX/JATS/CSV 多格式与内联表 | {'PASS' if results['tests']['multi_format_docx_jats_csv']['passed'] else 'FAIL'} | `papers={results['tests']['multi_format_docx_jats_csv']['papers_count']}, tables={results['tests']['multi_format_docx_jats_csv']['tables_indexed']}` |",
             f"| cross_block_continuation | 跨页断词续接引文精确匹配 | {'PASS' if results['tests']['cross_block_continuation']['passed'] else 'FAIL'} | `match={results['tests']['cross_block_continuation']['match']}` |",
             f"| encrypted_pdf_fallback | 状态降级为 unable/partial | {'PASS' if results['tests']['encrypted_pdf_fallback']['passed'] else 'FAIL'} | `status={results['tests']['encrypted_pdf_fallback']['status']}` |",
+            f"| prepare_stdout_contains_task | prepare 标准输出直出任务与契约 | {'PASS' if results['tests']['prepare_stdout_contains_task']['passed'] else 'FAIL'} | `chars={results['tests']['prepare_stdout_contains_task']['stdout_chars']}` |",
+            f"| unit_no_false_positive_10k_5m | 排除 10k/5m 误报且保留 Hz/kHz 检出 | {'PASS' if results['tests']['unit_no_false_positive_10k_5m']['passed'] else 'FAIL'} | `verified` |",
+            f"| derived_value_arithmetic_check | AST 算式核算与错误注入检出 | {'PASS' if results['tests']['derived_value_arithmetic_check']['passed'] else 'FAIL'} | `ok={results['tests']['derived_value_arithmetic_check']['ok_status']}` |",
+            f"| status_preserved_on_secondary_note_slip | 次要笔记瑕疵不强降级合法答案 | {'PASS' if results['tests']['status_preserved_on_secondary_note_slip']['passed'] else 'FAIL'} | `status={results['tests']['status_preserved_on_secondary_note_slip']['status']}` |",
+            f"| knowledge_alias_consistency | 术语与别名重复消歧告警 | {'PASS' if results['tests']['knowledge_alias_consistency']['passed'] else 'FAIL'} | `duplicate_knowledge_term` |",
         ])
         write_text_lf(bench_dir / "validator_benchmark.md", "\n".join(lines) + "\n")
 

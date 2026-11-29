@@ -322,18 +322,10 @@ def _build_case_brief(
             lines.append(txt)
             lines.append("")
 
-    lines.append("## 2. Output Contract")
+    lines.append("## 2. Output Contract (`output_contract`)")
     lines.append("```text")
     lines.append(format_contract_tree(contract, max_len=24000))
     lines.append("```")
-    if contract:
-        lines.append("")
-        lines.append("<details><summary>Raw output_contract JSON</summary>")
-        lines.append("")
-        lines.append("```json")
-        lines.append(json.dumps(contract, ensure_ascii=False, indent=2))
-        lines.append("```")
-        lines.append("</details>")
     lines.append("")
 
     lines.append(f"## 3. Papers & Structure ({len(papers_meta)})")
@@ -384,6 +376,25 @@ def _build_case_brief(
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _collect_task_text(case_data: Dict[str, Any], task_md_path: Optional[Path], max_len: int = 5000) -> str:
+    chunks: List[str] = []
+    for k, v in case_data.items():
+        if k in _SKIP_BRIEF_KEYS:
+            continue
+        if isinstance(v, str) and v.strip():
+            chunks.append(f"{k}: {v.strip()}")
+        elif isinstance(v, (list, dict)) and v:
+            chunks.append(f"{k}: " + json.dumps(v, ensure_ascii=False))
+    if task_md_path and task_md_path.is_file():
+        txt = task_md_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+        if txt:
+            chunks.append("task.md:\n" + txt[:2500])
+    combined = "\n".join(chunks)
+    if len(combined) > max_len:
+        combined = combined[: max_len - 40] + "\n...(truncated; see work/case_brief.md)"
+    return combined or "(no explicit instruction text found in case.json)"
 
 
 def run_prepare(input_dir: Path, case_path: Path, work_dir: Path, out_dir: Path) -> Dict[str, Any]:
@@ -471,10 +482,12 @@ def run_prepare(input_dir: Path, case_path: Path, work_dir: Path, out_dir: Path)
     target_file = "claims.json" if "reading-14" in SCRIPT_DIR.parent.name else "notes.json"
     summary_lines = [
         f"CASE_ID: {case_id}",
-        f"CASE_BRIEF: {brief_path} (READ THIS IN FULL, plus {case_path} and {task_md if task_md.is_file() else 'task.md'})",
+        f"CASE_BRIEF: {brief_path} (full backup; read if TASK/CONTRACT below is truncated)",
         f"ANSWER_TEMPLATE: {work_dir / 'answer_template.json'}",
-        "--- CONTRACT SUMMARY ---",
-        format_contract_tree(contract, max_len=5000),
+        "--- TASK ---",
+        _collect_task_text(case_data, task_md, max_len=5000),
+        "--- OUTPUT CONTRACT ---",
+        format_contract_tree(contract, max_len=4500),
         f"--- PAPERS ({len(papers_meta)}) ---",
     ]
     for p in papers_meta:
@@ -488,20 +501,25 @@ def run_prepare(input_dir: Path, case_path: Path, work_dir: Path, out_dir: Path)
         for sec in p["outline"][:28]:
             ps = sec.get("page_start") or "?"
             pe = sec.get("page_end") or ps
-            summary_lines.append(f"  - {sec['section_id']}: {sec['title']} (p.{ps}-{pe}, {sec.get('chars', 0)} chars)")
+            extras = []
+            if sec.get("tables"):
+                extras.append("tables=" + ",".join(sec["tables"]))
+            if sec.get("figures"):
+                extras.append("figures=" + ",".join(sec["figures"]))
+            ext_s = f" [{'; '.join(extras)}]" if extras else ""
+            summary_lines.append(f"  - {sec['section_id']}: {sec['title']} (p.{ps}-{pe}, {sec.get('chars', 0)} chars){ext_s}")
         if len(p["outline"]) > 28:
             summary_lines.append(f"  ... ({len(p['outline']) - 28} more sections in {brief_path})")
 
     summary_lines.extend([
         "--- NEXT ---",
         f"Skeleton written to {out_dir / 'result.json'}.",
-        f"1. Read {brief_path} for untruncated task instructions, full output_contract, tables, and reading signals.",
-        f"2. Read reader/*.md or inspect sections/tables with find.py --work {work_dir}.",
-        f"3. Write {work_dir / target_file} and {work_dir / 'answer.json'} (based on answer_template.json), then run finalize.py.",
+        f"1. Read reader/*.md (tables are inlined) or inspect sections/tables via find.py --work {work_dir}.",
+        f"2. Write {work_dir / 'answer.json'} (strictly matching output_contract) and {work_dir / target_file}, then run finalize.py.",
     ])
     summary = "\n".join(summary_lines)
-    if len(summary) > 14000:
-        summary = summary[:13950] + f"\n...(truncated; read full details in {brief_path})"
+    if len(summary) > 12000:
+        summary = summary[:11950] + f"\n...(truncated; read full details in {brief_path})"
     print(summary)
     return meta_payload
 

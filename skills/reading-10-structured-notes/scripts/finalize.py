@@ -22,6 +22,7 @@ from evidence import (
     format_anchor,
     scan_fields_evidence,
     verify,
+    verify_derived_values,
 )
 from output_contract import (
     build_skeleton,
@@ -414,6 +415,17 @@ def _project_sections_to_spec(sections: List[Dict[str, Any]], spec: Any) -> Any:
     return out
 
 
+def _has_structured_shape(spec: Any) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    if isinstance(spec.get("properties"), dict) and spec["properties"]:
+        return True
+    items = spec.get("items")
+    if isinstance(items, dict) and isinstance(items.get("properties"), dict) and items["properties"]:
+        return True
+    return False
+
+
 def _project_notes_to_contract(
     result: Dict[str, Any],
     contract: Any,
@@ -428,34 +440,40 @@ def _project_notes_to_contract(
     primary = notes["papers"][0]
     pmeta = papers_meta_by_id.get(primary.get("paper_id", ""), {})
     card = primary.get("card") or {}
+    req_fields = set(contract.get("required") or []) if isinstance(contract, dict) else set()
 
     for fname, fspec in specs.items():
         if not _is_empty_val(result.get(fname)):
             continue
         low = fname.lower()
         cand: Any = None
-        if low in {"paper_card", "card"}:
+        structured_or_req = _has_structured_shape(fspec) or (fname in req_fields)
+        if low in {"paper_card", "card"} and structured_or_req:
             cand = _project_card_to_spec(primary, pmeta, fspec)
-        elif low in {"section_notes", "section_summaries", "sections"}:
+        elif low in {"section_notes", "section_summaries", "sections"} and structured_or_req:
             cand = _project_sections_to_spec(primary.get("sections") or [], fspec)
-        elif low in {"knowledge", "knowledge_entries", "knowledge_points", "glossary"}:
+        elif low in {"knowledge", "knowledge_entries", "knowledge_points", "glossary"} and structured_or_req:
             cand = copy.deepcopy(primary.get("knowledge") or [])
-        elif low in {"comparison", "comparison_matrix"}:
+        elif low in {"comparison", "comparison_matrix"} and structured_or_req:
             cand = copy.deepcopy(notes.get("comparison") or [])
-        elif low in {"bibliography", "metadata"}:
+        elif low in {"bibliography", "metadata"} and structured_or_req:
             cand = copy.deepcopy(primary.get("bibliography") or {})
-        elif low in {"key_findings", "findings"}:
+        elif low in {"key_findings", "findings"} and structured_or_req:
             cand = copy.deepcopy(card.get("key_findings") or [])
-        elif low == "limitations":
+        elif low == "limitations" and (
+            _has_structured_shape(fspec) or (isinstance(fspec, dict) and fspec.get("type") == "array")
+        ):
             cand = copy.deepcopy(card.get("limitations") or [])
-        elif low == "not_reported":
+        elif low == "not_reported" and (
+            _has_structured_shape(fspec) or (isinstance(fspec, dict) and fspec.get("type") == "array")
+        ):
             cand = copy.deepcopy(card.get("not_reported") or [])
-        elif low == "summary":
+        elif low == "summary" and isinstance(fspec, dict) and fspec.get("type") == "string":
             parts = [s.get("summary", "") for s in (primary.get("sections") or []) if s.get("summary")]
             if not parts and isinstance(card.get("conclusions"), dict):
                 parts = [card["conclusions"].get("text", "")]
             cand = " ".join(parts).strip()
-        elif low == "sources":
+        elif low == "sources" and isinstance(fspec, dict) and fspec.get("type") == "array":
             cand = copy.deepcopy(sources_list)
         elif low == "evidence" and isinstance(fspec, dict) and fspec.get("type") == "array":
             cand = [
@@ -612,9 +630,15 @@ def _render_notes_md(
             lines.append(f"### `{fk}`")
             if isinstance(fv, str):
                 lines.append(fv)
+            elif isinstance(fv, dict):
+                for sub_k, sub_v in fv.items():
+                    if isinstance(sub_v, str):
+                        lines.append(f"- **{sub_k}**: {sub_v}")
+                    else:
+                        lines.append(f"- **{sub_k}**: `{json.dumps(sub_v, ensure_ascii=False)}`")
             else:
                 lines.append("```json")
-                lines.append(json.dumps(fv, ensure_ascii=False, indent=2)[:4000])
+                lines.append(json.dumps(fv, ensure_ascii=False, indent=2)[:16000])
                 lines.append("```")
             lines.append("")
 
@@ -636,8 +660,43 @@ def _render_comparison_md(notes: Dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _check_knowledge_consistency(
+    paper_note: Dict[str, Any],
+    warnings: List[Dict[str, Any]],
+) -> None:
+    """Flag unmerged duplicate terms/aliases or conflicting definitions within a paper's knowledge glossary."""
+    pid = paper_note.get("paper_id", "paper_1")
+    seen_norm: Dict[str, Tuple[int, str, str]] = {}
+    for kidx, kitem in enumerate(paper_note.get("knowledge") or []):
+        if not isinstance(kitem, dict):
+            continue
+        term = str(kitem.get("term") or "").strip()
+        defn = str(kitem.get("definition") or "").strip()
+        if not term:
+            continue
+        names = [term] + [str(a).strip() for a in (kitem.get("aliases") or []) if str(a).strip()]
+        for name in names:
+            norm = re.sub(r"[\s\-_]+", " ", name.lower()).strip()
+            if not norm:
+                continue
+            if norm in seen_norm:
+                prev_idx, prev_term, prev_def = seen_norm[norm]
+                if prev_idx != kidx:
+                    warnings.append({
+                        "code": "duplicate_knowledge_term",
+                        "context": f"{pid}.knowledge[{kidx}]",
+                        "term": name,
+                        "conflicts_with": f"{pid}.knowledge[{prev_idx}] ({prev_term})",
+                        "definition_differs": prev_def.lower() != defn.lower(),
+                    })
+                    break
+            else:
+                seen_norm[norm] = (kidx, term, defn)
+
+
 def _build_notes_index(notes: Dict[str, Any]) -> Dict[str, Any]:
     terms: Dict[str, List[Dict[str, Any]]] = {}
+    normalized_terms: Dict[str, List[str]] = {}
     sections_idx: List[Dict[str, Any]] = []
     for paper in notes.get("papers", []):
         pid = paper.get("paper_id", "paper_1")
@@ -663,13 +722,23 @@ def _build_notes_index(notes: Dict[str, Any]) -> Dict[str, Any]:
                 "paper_id": pid,
                 "kind": k.get("kind"),
                 "definition": str(k.get("definition") or "")[:200],
+                "aliases": [str(a) for a in (k.get("aliases") or []) if a],
                 "anchors": [e.get("anchor") for e in (k.get("evidence") or []) if e.get("anchor")],
             }
             terms.setdefault(term, []).append(entry)
+            norm_primary = re.sub(r"[\s\-_]+", " ", term.lower()).strip()
+            normalized_terms.setdefault(norm_primary, [])
+            if term not in normalized_terms[norm_primary]:
+                normalized_terms[norm_primary].append(term)
             for al in k.get("aliases") or []:
                 if al:
-                    terms.setdefault(str(al), []).append(entry)
-    return {"terms": terms, "sections": sections_idx}
+                    al_s = str(al)
+                    terms.setdefault(al_s, []).append(entry)
+                    norm_al = re.sub(r"[\s\-_]+", " ", al_s.lower()).strip()
+                    normalized_terms.setdefault(norm_al, [])
+                    if term not in normalized_terms[norm_al]:
+                        normalized_terms[norm_al].append(term)
+    return {"terms": terms, "normalized_terms": normalized_terms, "sections": sections_idx}
 
 
 def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
@@ -710,7 +779,8 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
     checks: List[Dict[str, Any]] = []
     change_records: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
-    must_fix: List[Dict[str, Any]] = []
+    notes_must_fix: List[Dict[str, Any]] = []
+    answer_must_fix: List[Dict[str, Any]] = []
 
     derived_vals: set[str] = set()
     for dv in answer.get("derived_values") or []:
@@ -729,13 +799,22 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
                     checks,
                     change_records,
                     warnings,
-                    must_fix,
+                    answer_must_fix,
                 )
+
+    derived_checks, derived_warns = verify_derived_values(
+        answer.get("derived_values"),
+        default_paper,
+        store,
+        multi_paper,
+    )
+    warnings.extend(derived_warns)
 
     for paper in notes.get("papers", []):
         pid = paper.get("paper_id") or default_paper
         if pid in papers_meta_by_id:
             _check_section_order(paper, papers_meta_by_id[pid], warnings)
+        _check_knowledge_consistency(paper, warnings)
         for sec in paper.get("sections") or []:
             sid = sec.get("section_id", "sec")
             for pidx, pt in enumerate(sec.get("points") or []):
@@ -751,7 +830,7 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
                         checks,
                         change_records,
                         warnings,
-                        must_fix,
+                        notes_must_fix,
                     )
         card = paper.get("card") or {}
         for slot, val in card.items():
@@ -767,7 +846,7 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
                     checks,
                     change_records,
                     warnings,
-                    must_fix,
+                    notes_must_fix,
                 )
             elif isinstance(val, list):
                 for lidx, item in enumerate(val):
@@ -783,7 +862,7 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
                             checks,
                             change_records,
                             warnings,
-                            must_fix,
+                            notes_must_fix,
                         )
         for kidx, kitem in enumerate(paper.get("knowledge") or []):
             if isinstance(kitem, dict) and isinstance(kitem.get("evidence"), list):
@@ -798,7 +877,7 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
                     checks,
                     change_records,
                     warnings,
-                    must_fix,
+                    notes_must_fix,
                 )
 
     fields_payload = copy.deepcopy(answer.get("fields") or {})
@@ -819,8 +898,11 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
             checks,
             change_records,
             warnings,
-            must_fix,
+            answer_must_fix,
         )
+
+    must_fix: List[Dict[str, Any]] = answer_must_fix + notes_must_fix
+    blocking_must_fix: List[Dict[str, Any]] = list(answer_must_fix)
 
     sources_list = [
         {
@@ -833,10 +915,10 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
         for p in papers_meta
     ]
 
-    intent = str(answer.get("status") or ("partial" if must_fix else "success")).lower()
+    intent = str(answer.get("status") or ("partial" if blocking_must_fix else "success")).lower()
     if intent not in {"success", "partial", "unable"}:
         intent = "partial"
-    if must_fix and intent == "success":
+    if blocking_must_fix and intent == "success":
         intent = "partial"
 
     skeleton = build_skeleton(contract, case_id, status_intent=intent)
@@ -877,14 +959,19 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
     if not closed:
         enrichments = {
             "status_reason": answer.get("status_reason") or (
-                "verified with unresolved issues; see evidence_check.json" if must_fix else "notes and answers verified"
+                "verified with unresolved issues; see evidence_check.json" if blocking_must_fix else "notes and answers verified"
             ),
             "structured_notes": notes,
             "evidence": resolved_answer_ev,
             "uncertainties": all_uncertainties,
             "sources": sources_list,
             "artifacts": artifacts,
-            "verification": {"counts": counts, "warning_count": len(warnings), "must_fix_count": len(must_fix)},
+            "verification": {
+                "counts": counts,
+                "derived_checks": derived_checks,
+                "warning_count": len(warnings),
+                "must_fix_count": len(must_fix),
+            },
             "change_records": change_records,
         }
         for ek, ev in enrichments.items():
@@ -903,17 +990,26 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
     # Check contract issues BEFORE finalizing status and writing artifacts.
     c_issues = contract_issues(contract, result)
     for ci in c_issues:
-        must_fix.append({"code": ci["code"], "context": ci["field"], "message": ci["message"]})
+        item = {"code": ci["code"], "context": ci["field"], "message": ci["message"]}
+        must_fix.append(item)
+        blocking_must_fix.append(item)
     if c_issues and intent == "success":
         intent = "partial"
 
     if "status" in specs or not closed:
         st_spec = specs.get("status")
         enum_vals = st_spec.get("enum") if isinstance(st_spec, dict) else None
-        if intent == "partial" or not result.get("status") or (isinstance(enum_vals, list) and result.get("status") not in enum_vals):
+        if intent in {"partial", "unable"}:
+            result["status"] = pick_status_value(contract, intent)
+        elif not result.get("status") or (isinstance(enum_vals, list) and result.get("status") not in enum_vals):
             result["status"] = pick_status_value(contract, intent)
     if not closed and not result.get("verification"):
-        result["verification"] = {"counts": counts, "warning_count": len(warnings), "must_fix_count": len(must_fix)}
+        result["verification"] = {
+            "counts": counts,
+            "derived_checks": derived_checks,
+            "warning_count": len(warnings),
+            "must_fix_count": len(must_fix),
+        }
 
     final_status = str(result.get("status") or intent)
     write_text_lf(
@@ -926,20 +1022,22 @@ def run_finalize(case_path: Path, work_dir: Path, out_dir: Path) -> int:
         "case_id": case_id,
         "note_files": note_files,
         "counts": counts,
+        "derived_checks": derived_checks,
         "must_fix": must_fix,
+        "blocking_must_fix": blocking_must_fix,
         "warnings": warnings,
         "change_records": change_records,
         "checks": checks,
     })
     write_json_atomic(out_dir / "result.json", result)
 
-    print(f"MUST_FIX ({len(must_fix)}):")
+    print(f"MUST_FIX ({len(must_fix)}, blocking={len(blocking_must_fix)}):")
     for m in must_fix[:15]:
         print(f"  - [{m.get('code')}] {m.get('context')}: {m.get('message') or m.get('quote', '')}")
     print(f"WARNINGS ({len(warnings)}):")
     for w in warnings[:15]:
         ctx = w.get("context") or w.get("paper_id") or ""
-        detail = w.get("missing_numbers") or w.get("mismatches") or w.get("sections") or w.get("text") or w.get("quote", "")
+        detail = w.get("missing_numbers") or w.get("mismatches") or w.get("sections") or w.get("term") or w.get("text") or w.get("quote", "")
         print(f"  - [{w.get('code')}] {ctx}: {detail}")
     print(
         f"STATS: checks={len(checks)} exact={counts['exact']} relocated={counts['relocated']} "
