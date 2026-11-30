@@ -1,68 +1,58 @@
-# 阅读 10｜文献总结与结构化笔记（`reading-10-structured-notes`）
+# 阅读 10｜从章节到证据的科研笔记（`section-evidence-notes`）
 
-> 将文献理解交还给正在精读原文的 Agent；脚本专注**多格式版面解析、内联表格还原、跨页续接引文核验、AST 算式验算、单位/否定/推测护栏、术语归一化与契约无损投影**。
+按论文真实的章节树与论证顺序制作可检索结构化笔记，并将每一条关键论断、定量数值及分母、适用条件、文献冲突和未报告边界精确回链至原文锚点，助力实现科研阅读“**对得上、留得住、找得回、用得上**”。
 
-## 1. 演进与实测优化轨迹（v1 → v5）
+---
 
-- **v1（`104110`，65.67 分）与 v2（`113257`，57.67 分）**：v2 引入重型规则骨架与多轮 JSON Pointer 审计协议，在 64 次请求 / 900 秒预算下耗尽轮次并残留机械模板痕迹（平台评语：*"Partial credit — push your agent for a more complete, genuinely-derived solution."*）。
-- **v3（`122235`，73.33 分，前阶段最高）与 v4（`122316`，62.67 分）对比复盘**：v4 虽补全了多格式与表格内联，但存在四项退步——`prepare.py` 移除了标准输出 `--- TASK ---` 增加文件跳转轮次、`finalize.py` 将次要笔记引文偏差强行降级主交付 `status="partial"`、`evidence.py` 单字母单位触发 `10k`/`5 m` 误报、以及 `SKILL.md` 单行压缩模板降低指令遵循率。
-- **v5 核心升级（引入 `skill-creator` 闭环优化）**：
-  1. **一次调用拿全上下文**：`prepare.py` 标准输出直接返回未过载的 `--- TASK ---`、`--- OUTPUT CONTRACT ---` 与带 `[tables=...]` 索引的章节大纲，常规案例省去 3–4 轮冗余读文件；同时保留完整 `work/case_brief.md` 与 `work/answer_template.json` 兜底。
-  2. **AST 安全算式验算（`verify_derived_values`）**：对 `answer.json` 的 `derived_values` 执行纯 AST 四则运算求值与原值 `inputs` 逐字引文落地核查，及时发现计算偏差与无据数字。
-  3. **主次分离的状态保护与零误报单位校验**：移除 `k`/`m`/`s` 等易混淆单字母单位（保留大写开尔文 `K`、`kHz`/`MPa`/`°C` 等明确单位）；将 `not_reported` 纳入否定边界词；仅当契约报错或主答案/推导引文未核验时降级 `partial`，绝不因次要笔记瑕疵覆盖合法 `"success"`。
-  4. **术语别名一致性与完整 Markdown 渲染**：自动检测未合并的缩写/同义术语重复（`duplicate_knowledge_term`），在 `notes_index.json` 生成标准化倒排表 `normalized_terms`；修复 `notes.md` 长字典字段截断问题。
+## 一、核心设计与文件结构
 
-## 2. `skill-creator` A/B 对照与基准验证结果
+本 Skill 将“文献理解与写作”交由执行 Agent 完成，同时用一组零网络、零外部模型依赖的确定性 Python 脚本确保**原句定位、数值/分母核对、跨章节追问与 JSON Schema 契约交付**的严谨性。
 
-使用 `.agents/skills/skill-creator` 在 3 个覆盖真实长 PDF 封闭契约、多格式跨篇冲突、加密边界对抗的案例上执行 `with_skill (v5)` vs `old_skill (v4)` 平行对照评测（见工作区外的独立评测集）：
+| 文件路径 | 用途与说明 | 何时查阅 / 调用 |
+|---|---|---|
+| [SKILL.md](SKILL.md) | 技能本体：触发条件、五步阅读与写卡规范、疑难版式/扫描件处置及预算注意事项 | 任务触发后首先精读 |
+| [workflow.md](workflow.md) | 操作速查：五步命令清单、写卡核对项、扫描件 `Parent`/`SHA-256` 转录规范与 `fields.json` 映射示例 | 日常执行或快速核查参数格式时 |
+| [examples/demo.md](examples/demo.md) | 最小调用示例：合成样例 `toy.md`、完整 CLI 调用与 `notes.json`/`notes.md` 示意输出 | 首次使用或核对最小格式时 |
+| `scripts/source_index.py` | 多格式原文解析与分块建索引（PDF / JATS XML / DOCX / UTF-8 Markdown / TXT），按摘要去重并绑定扫描件物理页转录 | 第 1 步建立 `index.json` |
+| `scripts/notes.py` | 提供 `find`（段落定位检索）、`check`（引文/数值/分母/状态/条件/关联校验与 `notes.md`/`notes.tsv` 导出）、`ask`（按词表/问题/上下文加权召回证据卡片） | 第 2–4 步检索、核验与追问 |
+| `scripts/case_output.py` | 支持 `$json`/`$text`/`$artifact` 绑定，依据 `output_contract`（优先 `jsonschema`，缺失时用内置 `portable_check`）校验并原子写入 `result.json` | 第 5 步契约映射与交付 |
+| `scripts/check_case.py` | 独立复检已生成的 `result.json`、原 `case_id`、`output_contract` 约束及产物路径有效性 | 交付前终检 |
+| `scripts/selftest.py` | 内置自检套件（含正常链路及锚点错误、数值篡改、单侧冲突、版本哈希失效、文件缺失与嵌套契约反例） | 修改说明或环境部署后验证 |
 
-| 评测维度 | `old_skill` (v4) | `with_skill` (v5) | 实测变化 / 说明 |
-|---|---|---|---|
-| **断言总通过率** (`benchmark.json`) | **86.7%** (13/15) | **100.0%** (15/15) | **+13.3%**（v5 补齐 `derived_checks` AST 算式验证） |
-| **平均工具调用次数** | 24.0 次 (22 / 28 / 22) | **16.3 次** (16 / 15 / 18) | **-32.1%**（`prepare.py` 直出任务与精简 `SKILL.md`） |
-| **平均端到端耗时** | 205.3s | **198.7s** | 耗时略降 6.7s，零运行错误 |
-| **Eval 1 盲测对比** (`comparator.md`) | 8.6 / 10 (4/5 断言) | **8.7 / 10** (5/5 断言) | 胜出点：18/18 算式验证、167 vs 137 精确引文、13 vs 3 词条索引 |
-| **本地 `self_test.py`** | 7 组 | **12 组全过 (`all_passed: true`)** | 覆盖 5 项故障注入与 5 项 v5 回归守护 |
+---
 
-## 3. 快速执行流程
+## 二、运行环境与依赖条件
 
-```bash
-export PYTHONDONTWRITEBYTECODE=1
-S=/skills/weekly-skill
-[ -f "$S/scripts/prepare.py" ] || S=/app/submission
+- **基础运行环境**：**Python 3.9+**（标准库即可运行 JATS XML / `.nxml`、DOCX、Markdown、纯文本建索引，以及 `notes.py`、`case_output.py`、`check_case.py` 和 `selftest.py`）。
+- **PDF 与视觉可选依赖**：
+  - 文本型 PDF 首选系统工具 Poppler `pdftotext`（`-bbox-layout`）；缺失时自动回退至 Python `pdfplumber`（在 **`pdfplumber==0.11.9`** 上验证，环境允许时可通过 `python3 -m pip install pdfplumber==0.11.9` 安装）。
+  - 复杂双栏、图像表与扫描页辅助检查可选 `pdftoppm`（如 `pdftoppm -f N -l N -r 140 -png`）与 `tesseract`（如 `-l eng` 或确认 `tesseract --list-langs` 含 `chi_sim`）。
+  - 合同校验优先调用 `jsonschema` + `referencing`，未安装时自动启用 `case_output.py` 内置全功能校验器（支持 `$ref`、`allOf`/`anyOf`/`oneOf`/`not`、`if`/`then`/`else`、`patternProperties`、`additionalProperties`、`uniqueItems` 等）。
 
-# 1) 解析输入并直接查看 TASK / OUTPUT CONTRACT / 章节与表格大纲
-python3 "$S/scripts/prepare.py" --input /input --case /input/case.json --work /app/work/r10 --out /app/output
+---
 
-# 2) 按原大纲精读 reader/*.md，或定向查看指定章节/表格/原页
-python3 "$S/scripts/find.py" --work /app/work/r10 --section sec_1
-python3 "$S/scripts/find.py" --work /app/work/r10 --tables
-python3 "$S/scripts/find.py" --work /app/work/r10 --page 8 --raw
+## 三、核心字段字典与锚点约定
 
-# 3) 写入 work/answer.json 与 work/notes.json（可分片 notes_1.json...）后核验交付
-python3 "$S/scripts/finalize.py" --case /input/case.json --work /app/work/r10 --out /app/output
-```
+- **区块锚点（`anchor`）**：由 `source_index.py` 生成 `<文件SHA-256前12位>-<4位序号>`（如 `3a9f0c12d4b8-0002`）。当源文件改动时哈希前缀自动变更，强迫重索引以防止旧锚点失效。
+- **卡片类型（`kind`）**：`question` \| `data` \| `method` \| `finding` \| `interpretation` \| `limitation` \| `recommendation`。
+- **依据状态（`status`）**：
+  - `supported`：原文直接报告，须附逐字 `evidence`；
+  - `inference`：读者基于原文推导或单位换算，须附 `evidence` 与写明公式/分母/单位/舍入的 `boundary`；
+  - `not_reported`：已在明确范围检索但未报告，须在 `boundary` 说明检索范围；
+  - `inaccessible`：受加密、缺页或图像模糊等客观条件限制无法读取，须说明阻碍与待核物理页；
+  - `conflicting`：存在相互矛盾的结论或数值，须至少保留 **2 条不同 `(anchor, quote)` 的双方原句**并在 `boundary` 排除人群/版本差异。
+- **跨节关联（`links[].relation`）**：`supports` \| `qualifies` \| `contrasts` \| `depends_on` \| `uses`。
 
-## 4. 锚点、字典、校验码与可复用资源
+---
 
-- **锚点格式**：单篇 `p3_b04`、`tab_1`、`fig_2`、`eq_1`、`docx_para:5`；多篇 `paper_2:p3_b04`。`notes.md` 中展示为 `[p.3 tab_1]`。
-- **可复用资源**：
-  - 笔记模板：[templates/paper_note_template.md](templates/paper_note_template.md)
-  - 字段字典与 Schema：[schemas/field_dictionary.yaml](schemas/field_dictionary.yaml)、[schemas/notes.schema.json](schemas/notes.schema.json)、[schemas/answer.schema.json](schemas/answer.schema.json)
-  - 最小示例（非正式案例）：[examples/example_case.json](examples/example_case.json)、[examples/example_paper.md](examples/example_paper.md)、[examples/example_notes.json](examples/example_notes.json)、[examples/example_answer.json](examples/example_answer.json)
-- **校验码说明**（见 `scripts/evidence.py` & `scripts/finalize.py`）：
-  - 引文匹配：`exact` / `relocated` / `fuzzy`（≥ 0.90）/ `unverified`（记入 `must_fix`）/ `too_short`
-  - 事实验算：`derived_checks`（`verified` / `mismatch` / `input_ungrounded`）、`derived_value_mismatch`、`derived_input_not_in_evidence`
-  - 事实与结构告警：`unit_mismatch`、`number_not_in_evidence`、`negation_dropped`、`hedge_dropped`、`duplicate_knowledge_term`、`section_order_mismatch`、`missing_major_sections`
+## 四、适用范围、已知限制与自检方法
 
-## 5. 依赖、限制与自测命令
-
-- **运行环境**：Python ≥ 3.10；`PyMuPDF (fitz)`（推荐）、`pdfplumber`、`pypdf`、`python-docx`、`Pillow`（缺失时自动降级，契约/算式/RDF/HTML/TeX/CSV/JATS 校验均基于标准库零依赖运行）。
-- **Known Limits**：无 Tesseract 时扫描件无法本地 OCR，脚本自动保存高分辨率截图并标记 `ocr_unavailable`；复杂多行 2D 公式需结合 `--render-page` 辅助确认。
-- **自测与静态合规检查**：
-  ```bash
-  export PYTHONDONTWRITEBYTECODE=1
-  python3 scripts/self_test.py --out-dir /tmp/reading10-selftest --write-benchmark
-  python3 ../../.agents/skills/skill-creator/scripts/quick_validate.py .
+- **适用范围**：单篇或多篇混传科研文献的结构化笔记生成、定量测量（含分子/分母）精准溯源、文献冲突保留、跨章节问答与基于 JSON Schema `output_contract` 的结构化交付。
+- **已知限制**：
+  1. 严格离线运行，不访问外部数据库补充未提供的文献元数据。
+  2. 文本逐字核验仅确认引文真实存在于对应区块中；**论断逻辑推演、否定词保真、图表误差线解读与无文字层公式符号**仍须结合原页渲染图像由阅读者复核。
+- **安装后快速自检**：
+  ```sh
+  python3 scripts/selftest.py
   ```
-  完整测试实录见 [benchmarks/validator_benchmark.md](benchmarks/validator_benchmark.md)。版本：`v5.0.0` · BUCT Product Arena Team · MIT / CC-BY-4.0。
+  预期输出两行 `PASS:` 汇总日志且退出码为 `0`（版本：`v1.0`）。
