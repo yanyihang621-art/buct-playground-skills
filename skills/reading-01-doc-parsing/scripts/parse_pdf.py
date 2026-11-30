@@ -1,433 +1,281 @@
-#!/usr/bin/env python3
-"""Main orchestrator CLI for deterministic scientific PDF parsing."""
-
-from __future__ import annotations
-
+"""Extract a page-anchored ledger from an actual PDF; coordinates are top-left points."""
 import argparse
-import html as html_lib
+import hashlib
 import json
-import sys
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from diagnose_pdf import diagnose_pdf
-from extract_formulas import extract_formulas
-from extract_tables import extract_tables
-from layout_order import extract_ordered_blocks
-from ocr_pipeline import run_ocr_on_image, run_ocr_on_page
-from pdf_utils import write_json_atomic, write_text_lf
-from structure_parser import parse_document_structure
+from layout import aligned_tables, classify, group_lines, median
 
 
-def _render_markdown(doc_data: Dict[str, Any]) -> str:
-    lines: List[str] = []
-    meta = doc_data.get("metadata", {})
-    title = meta.get("title") or Path(doc_data.get("source_file", "document.pdf")).name
-    lines.append(f"# {title}")
-    lines.append("")
-    if meta.get("authors"):
-        lines.append(f"**Authors:** {', '.join(meta['authors'])}")
-    if meta.get("affiliations"):
-        lines.append(f"**Affiliations:** {'; '.join(meta['affiliations'])}")
-    if meta.get("keywords"):
-        lines.append(f"**Keywords:** {', '.join(meta['keywords'])}")
-    lines.append(f"**Status:** `{doc_data.get('status')}` | **Pages:** {doc_data.get('diagnostics', {}).get('page_count', 0)}")
-    lines.append("")
+def save(path, value):
+    tmp = path.with_suffix(path.suffix+".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
 
-    if doc_data.get("uncertainties"):
-        lines.append("## Parsing Uncertainties & Anomalies")
-        for u in doc_data["uncertainties"]:
-            lines.append(f"- **[{u.get('severity', 'info')}] {u.get('code', 'uncertainty')}** (pages {u.get('pages', [])}): {u.get('message', '')}")
-        lines.append("")
 
-    if meta.get("abstract"):
-        lines.append("## Abstract")
-        lines.append(meta["abstract"])
-        lines.append("")
+def command(args, timeout=45):
+    run = subprocess.run([str(a) for a in args], capture_output=True, timeout=timeout)
+    if run.returncode:
+        raise ValueError(run.stderr.decode("utf-8","replace").strip()[:480] or f"tool exit {run.returncode}")
+    return run.stdout
 
-    tables_by_id = {t["table_id"]: t for t in doc_data.get("tables", [])}
-    eqs_by_block: Dict[str, List[Dict[str, Any]]] = {}
-    for eq in doc_data.get("formulas", {}).get("display_equations", []):
-        for bid in eq.get("block_ids", []):
-            eqs_by_block.setdefault(bid, []).append(eq)
 
-    emitted_eqs = set()
-    lines.append("## Document Content (Reading Order)")
-    lines.append("")
-    for blk in doc_data.get("blocks", []):
-        role = blk.get("role", "body")
-        if role in ("title", "authors", "affiliation", "keywords", "figure_text", "publication_notice"):
+def box(seq):
+    return [round(float(v),2) for v in seq]
+
+
+def new_page(n,w,h):
+    return dict(page=n,width=round(float(w),2),height=round(float(h),2),lines=[],tables=[],
+                images=[],warnings=[],method=None)
+
+
+def ruled_tables(page,n):
+    tables = []
+    for t in page.find_tables():
+        if len(t.rows) < 2 or max(len(r.cells) for r in t.rows) < 2:
             continue
-        prov = f"[p.{blk['page']} | {blk['block_id']} | col:{blk.get('column')} | bbox:{blk['bbox']}]"
-        if role == "heading":
-            lines.append(f"### {blk['text']}  \n<sub>{prov}</sub>")
-            lines.append("")
-        elif role == "table_ref":
-            tid = blk.get("table_id")
-            tab = tables_by_id.get(tid)
-            if tab:
-                cap = tab.get("caption") or tab.get("label") or tid
-                lines.append(f"#### {cap}  \n<sub>[pages {tab.get('pages')} | {tid} | bbox:{tab.get('bbox')}]</sub>")
-                if tab.get("markdown"):
-                    lines.append(tab["markdown"])
-                elif tab.get("ocr_text"):
-                    lines.append(f"> *[Image Table OCR fallback]* {tab['ocr_text']}")
-                if tab.get("notes"):
-                    lines.append(f"*Notes:* {' '.join(tab['notes'])}")
-                lines.append("")
-        elif role == "footnote":
-            lines.append(f"> *Footnote {prov}:* {blk['structured_text']}")
-            lines.append("")
-        else:
-            eqs = eqs_by_block.get(blk["block_id"], [])
-            if eqs:
-                for eq in eqs:
-                    if eq["eq_id"] not in emitted_eqs:
-                        emitted_eqs.add(eq["eq_id"])
-                        lines.append(f"$$\n{eq['structured_text']}\n$$\n<sub>[p.{eq['page']} | {eq['eq_id']} | bbox:{eq['bbox']}]</sub>")
-                        lines.append("")
-            else:
-                lines.append(f"{blk['structured_text']}  \n<sub>{prov}</sub>")
-                lines.append("")
-
-    # Emit any image tables that did not have a table_ref anchor
-    for tab in doc_data.get("tables", []):
-        if tab.get("is_image_table"):
-            lines.append(f"#### {tab.get('caption') or tab.get('label')} (Image Table)")
-            lines.append(f"- Status: `{tab.get('status')}` | Pages: {tab.get('pages')} | BBox: {tab.get('bbox')}")
-            if tab.get("crop_path"):
-                lines.append(f"- Crop: `{tab['crop_path']}`")
-            if tab.get("ocr_text"):
-                lines.append(f"- OCR preview: {tab['ocr_text']}")
-            lines.append("")
-
-    return "\n".join(lines).strip() + "\n"
+        grid, cells = t.extract(), []
+        xs = sorted({round(v,2) for b in t.cells for v in (b[0],b[2])})
+        ys = sorted({round(v,2) for b in t.cells for v in (b[1],b[3])})
+        for ri,row in enumerate(t.rows):
+            for ci,b in enumerate(row.cells):
+                if b is None:
+                    continue
+                x0,y0,x1,y1=box(b)
+                cells.append(dict(row=ys.index(y0)+1,column=xs.index(x0)+1,
+                                  row_span=ys.index(y1)-ys.index(y0),col_span=xs.index(x1)-xs.index(x0),
+                                  bbox=[x0,y0,x1,y1],text=grid[ri][ci]))
+        tables.append(dict(id=f"p{n:03d}-t{len(tables)+1:02d}",bbox=box(t.bbox),rows=grid,cells=cells,
+                           basis="intersecting vector rules; null row slots can be covered by a spanning cell"))
+    return tables
 
 
-def _render_tables_html(tables: Sequence[Dict[str, Any]]) -> str:
-    parts = [
-        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Extracted Tables</title>",
-        "<style>body{font-family:sans-serif;margin:24px;}table{border-collapse:collapse;margin:12px 0;}th,td{border:1px solid #888;padding:6px 10px;text-align:left;}th{background:#f2f4f7;}</style>",
-        "</head><body><h1>Extracted Tables</h1>",
-    ]
-    for tab in tables:
-        cap = html_lib.escape(str(tab.get("caption") or tab.get("label") or tab["table_id"]))
-        parts.append(f"<h2>{html_lib.escape(tab['table_id'])}: {cap} (Pages {tab.get('pages')})</h2>")
-        if tab.get("html"):
-            parts.append(tab["html"])
-        else:
-            parts.append(f"<p><em>Status: {html_lib.escape(str(tab.get('status')))}</em></p>")
-        if tab.get("notes"):
-            parts.append(f"<p><small>{html_lib.escape(' '.join(tab['notes']))}</small></p>")
-    parts.append("</body></html>\n")
-    return "\n".join(parts)
+def plumber_pages(path):
+    import pdfplumber
+    output=[]
+    with pdfplumber.open(path) as doc:
+        for n,p in enumerate(doc.pages,1):
+            rec=new_page(n,p.width,p.height)
+            rec["method"]="pdfplumber"
+            # CropBox/MediaBox origins can be nonzero. pdfplumber uses its page bbox as frame.
+            ox,oy=p.bbox[:2]
+            try:
+                rec["tables"]=ruled_tables(p,n)
+            except (ValueError,IndexError,TypeError) as e:
+                rec["warnings"].append("Table grid uncertain: "+str(e)[:180])
+            for t in rec["tables"]:
+                for obj in [t,*t["cells"]]:
+                    b=obj["bbox"]; obj["bbox"]=box([b[0]-ox,b[1]-oy,b[2]-ox,b[3]-oy])
+            for im in p.images:
+                rec["images"].append({"id":f'p{n:03d}-im{len(rec["images"])+1:02d}',
+                    "bbox":box([im["x0"]-ox,im["top"]-oy,im["x1"]-ox,im["bottom"]-oy])})
+            words=[]
+            try:
+                ptext=p.dedupe_chars()
+                raw=ptext.extract_words(x_tolerance=2,y_tolerance=3,return_chars=True)
+            except TypeError:
+                raw=p.extract_words(x_tolerance=2,y_tolerance=3)
+            for w in raw:
+                chars=w.get("chars",[])
+                b=box([w["x0"]-ox,w["top"]-oy,w["x1"]-ox,w["bottom"]-oy])
+                token={"text":w["text"],"bbox":b,"size":round(median([c["size"] for c in chars],b[3]-b[1]),2)}
+                # Retain font runs and baseline offsets even for small index glyphs.
+                groups=[]
+                for c in chars:
+                    key=(round(c["size"],2),c.get("fontname",""),round(c["bottom"]-oy,1))
+                    if not groups or groups[-1][0]!=key:
+                        groups.append((key,[]))
+                    groups[-1][1].append(c)
+                if len(groups)>1 or not w.get("upright",True):
+                    token["glyph_runs"]=[{"text":"".join(c["text"] for c in cs),"size":k[0],"font":k[1],
+                        "bottom":k[2],"bbox":box([min(c["x0"] for c in cs)-ox,min(c["top"] for c in cs)-oy,
+                        max(c["x1"] for c in cs)-ox,max(c["bottom"] for c in cs)-oy])} for k,cs in groups]
+                words.append(token)
+            rec["lines"]=group_lines(words,p.width,rec["tables"])
+            output.append(rec)
+            p.close()
+    return output
 
 
-def _render_tables_markdown(tables: Sequence[Dict[str, Any]]) -> str:
-    if not tables:
-        return "# Extracted Tables\n\n(No tables extracted.)\n"
-    parts: List[str] = ["# Extracted Tables", ""]
-    for tab in tables:
-        cap = str(tab.get("caption") or tab.get("label") or tab["table_id"])
-        parts.append(f"## {tab['table_id']} ({tab.get('label') or tab['table_id']}): {cap} (Pages {tab.get('pages')})")
-        if tab.get("markdown"):
-            parts.append(str(tab["markdown"]).strip())
-        elif tab.get("is_image_table"):
-            parts.append(f"- **Status:** `{tab.get('status')}` (raster image table)")
-            if tab.get("crop_path"):
-                parts.append(f"- **Crop:** `{tab['crop_path']}`")
-            if tab.get("ocr_text"):
-                parts.append(f"- **OCR preview:** {tab['ocr_text']}")
-        else:
-            parts.append(f"- **Status:** `{tab.get('status')}`")
-        if tab.get("notes"):
-            parts.append(f"- **Notes:** {' '.join(str(n) for n in tab['notes'])}")
-        parts.append("")
-    return "\n".join(parts).rstrip() + "\n"
+def poppler_pages(path):
+    blob=command(["pdftotext","-bbox-layout","-enc","UTF-8",path,"-"],100)
+    # Some embedded fonts map a glyph into an XML-forbidden control or an
+    # illegal numeric character reference. Preserve that position as unknown.
+    xml=blob.decode("utf-8","replace")
+    xml=re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]","\ufffd",xml)
+    def legal_ref(match):
+        val=int(match[1][1:],16) if match[1].startswith("x") else int(match[1])
+        return match[0] if val in (9,10,13) or 32<=val<=0xd7ff or 0xe000<=val<=0xfffd or 0x10000<=val<=0x10ffff else "\ufffd"
+    xml=re.sub(r"&#(x[0-9a-fA-F]+|[0-9]+);",legal_ref,xml)
+    root=ET.fromstring(xml); pages=[]
+    for n,p in enumerate(root.findall(".//{*}page"),1):
+        rec=new_page(n,p.get("width"),p.get("height")); rec["method"]="poppler-bbox"
+        words=[]
+        for w in p.findall(".//{*}word"):
+            b=box([w.get(k) for k in ["xMin","yMin","xMax","yMax"]])
+            words.append({"text":"".join(w.itertext()),"bbox":b,"size":round(b[3]-b[1],2)})
+        rec["lines"]=group_lines(words,rec["width"],[])
+        rec["warnings"].append("Word boxes available; vector rules, font runs and image inventory unavailable in this backend.")
+        pages.append(rec)
+    return pages
 
 
-def _build_compact_summary(doc_data: Dict[str, Any]) -> Dict[str, Any]:
-    def _trim_sec(s: Dict[str, Any]) -> Dict[str, Any]:
-        return {
-            "section_id": s["section_id"],
-            "level": s["level"],
-            "number": s.get("number"),
-            "title": s["title"],
-            "page_start": s["page_start"],
-            "page_end": s["page_end"],
-            "block_count": len(s.get("block_ids", [])),
-            "children": [_trim_sec(c) for c in s.get("children", [])],
-        }
-
-    summary: Dict[str, Any] = {
-        "schema_version": doc_data["schema_version"],
-        "source_file": doc_data["source_file"],
-        "status": doc_data["status"],
-        "page_count": doc_data["diagnostics"]["page_count"],
-        "analyzed_pages": doc_data["diagnostics"]["analyzed_pages"],
-        "encrypted": doc_data["diagnostics"]["encrypted"],
-        "body_font_size": doc_data["diagnostics"]["body_font_size"],
-        "metadata": {
-            "title": doc_data["metadata"].get("title"),
-            "authors": doc_data["metadata"].get("authors", [])[:12],
-            "affiliations": doc_data["metadata"].get("affiliations", [])[:6],
-            "abstract_preview": (doc_data["metadata"].get("abstract") or "")[:400],
-            "keywords": doc_data["metadata"].get("keywords", [])[:12],
-        },
-        "sections_outline": [_trim_sec(s) for s in doc_data.get("sections", [])],
-        "counts": {
-            "blocks": len(doc_data.get("blocks", [])),
-            "headers_footers": len(doc_data.get("headers_footers", [])),
-            "marginalia": len(doc_data.get("marginalia", [])),
-            "footnotes": len(doc_data.get("footnotes", [])),
-            "tables": len(doc_data.get("tables", [])),
-            "figures": len(doc_data.get("figures", [])),
-            "display_equations": len(doc_data.get("formulas", {}).get("display_equations", [])),
-            "references": len(doc_data.get("references", [])),
-            "uncertainties": len(doc_data.get("uncertainties", [])),
-            "change_log": len(doc_data.get("change_log", [])),
-        },
-        "anomalies": doc_data["diagnostics"].get("anomalies", []),
-        "uncertainties": doc_data.get("uncertainties", [])[:12],
-    }
-
-    # Ensure compact size <= 8 KB
-    raw = json.dumps(summary, ensure_ascii=False)
-    if len(raw.encode("utf-8")) > 7800:
-        summary["sections_outline"] = summary["sections_outline"][:20]
-        summary["uncertainties"] = summary["uncertainties"][:6]
-    return summary
-
-
-def run_parse_pipeline(
-    pdf_path: str | Path,
-    out_dir: str | Path,
-    ocr_mode: str = "auto",
-    save_crops: bool = False,
-    max_pages: Optional[int] = None,
-) -> Dict[str, Any]:
-    """Run the complete deterministic PDF parsing pipeline and write output artifacts."""
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    crops_dir = (out_path / "crops") if save_crops else None
-
-    diagnostics = diagnose_pdf(pdf_path, max_pages=max_pages)
-    uncertainties: List[Dict[str, Any]] = []
-    if 0 < diagnostics["analyzed_pages"] < diagnostics["page_count"]:
-        first_missing = diagnostics["analyzed_pages"] + 1
-        uncertainties.append({"code": "page_limit", "severity": "high", "pages": [],
-                              "message": f"Pages {first_missing}–{diagnostics['page_count']} were outside this pass."})
-
-    if diagnostics.get("encrypted") or diagnostics.get("corrupt") or not diagnostics.get("file_exists"):
-        for anom in diagnostics.get("anomalies", []):
-            uncertainties.append(
-                {
-                    "code": anom["code"],
-                    "severity": anom["severity"],
-                    "pages": anom["pages"],
-                    "message": anom["detail"],
-                }
-            )
-        doc_data: Dict[str, Any] = {
-            "schema_version": "1.0.0",
-            "source_file": str(pdf_path),
-            "status": "refused",
-            "diagnostics": diagnostics,
-            "metadata": {"title": None, "authors": [], "affiliations": [], "abstract": None, "keywords": [], "toc": []},
-            "sections": [],
-            "blocks": [],
-            "headers_footers": [],
-            "marginalia": [],
-            "footnotes": [],
-            "tables": [],
-            "figures": [],
-            "formulas": {"display_equations": [], "inline_formula_spans": [], "stats": {"display_count": 0, "inline_block_count": 0, "complex_2d_count": 0}},
-            "references": [],
-            "uncertainties": uncertainties,
-            "change_log": [],
-        }
+def render(path, page, out, dpi=120):
+    if shutil.which("pdftoppm"):
+        command(["pdftoppm","-f",page,"-l",page,"-r",dpi,"-singlefile","-png",path,out.with_suffix("")],65)
     else:
-        ocr_cb = None
-        if ocr_mode != "off":
-            def _img_ocr_cb(pil_img: Any, pnum: int, bbox: Sequence[float], save_p: Optional[Path]) -> Dict[str, Any]:
-                return run_ocr_on_image(pil_img, page_num=pnum, offset_bbox=bbox, dpi=300, psm=6, save_path=save_p)
-
-            ocr_cb = _img_ocr_cb
-
-        tables = extract_tables(
-            pdf_path,
-            diagnostics,
-            crops_dir=crops_dir,
-            ocr_fn=ocr_cb,
-            max_pages=max_pages,
-        )
-
-        # Adaptive OCR for scanned or garbled pages
-        ocr_results: Dict[int, Dict[str, Any]] = {}
-        if ocr_mode != "off":
-            for prof in diagnostics.get("page_profiles", []):
-                pnum = prof["page"]
-                ptype = prof["page_type"]
-                if ocr_mode == "always" or ptype in ("scanned_no_text", "garbled_font_cid"):
-                    ocr_res = run_ocr_on_page(pdf_path, page_num=pnum, crops_dir=crops_dir, dpi=300)
-                    ocr_results[pnum] = ocr_res
-                    if ocr_res.get("ocr_status") in ("unavailable", "failed", "empty"):
-                        uncertainties.append(
-                            {
-                                "code": f"ocr_{ocr_res.get('ocr_status')}",
-                                "severity": "high",
-                                "pages": [pnum],
-                                "message": ocr_res.get("reason") or f"OCR yielded no usable text on page {pnum}.",
-                                "image_path": ocr_res.get("image_path"),
-                            }
-                        )
-                    elif ocr_res.get("low_confidence_spans"):
-                        uncertainties.append(
-                            {
-                                "code": "ocr_low_confidence",
-                                "severity": "medium",
-                                "pages": [pnum],
-                                "message": f"OCR mean_confidence={ocr_res['mean_confidence']} with {len(ocr_res['low_confidence_spans'])} low-confidence words (<60).",
-                            }
-                        )
-
-        layout_data = extract_ordered_blocks(
-            pdf_path,
-            diagnostics,
-            tables=tables,
-            ocr_results=ocr_results,
-            max_pages=max_pages,
-        )
-        formulas = extract_formulas(
-            pdf_path,
-            blocks=layout_data["blocks"],
-            diagnostics=diagnostics,
-            crops_dir=crops_dir,
-            max_pages=max_pages,
-        )
-        structure = parse_document_structure(
-            pdf_path,
-            layout_data=layout_data,
-            tables=tables,
-            formulas=formulas,
-            diagnostics=diagnostics,
-            max_pages=max_pages,
-        )
-
-        # Record uncertainties from image tables, garbled pages, disordered pages;
-        # keep complex_2d_formula as non-blocking advisories unless no digital equations remain.
-        advisories: List[Dict[str, Any]] = []
-        for anom in diagnostics.get("anomalies", []):
-            uncertainties.append(
-                {
-                    "code": anom["code"],
-                    "severity": anom["severity"],
-                    "pages": anom["pages"],
-                    "message": anom["detail"],
-                }
-            )
-        for tab in tables:
-            if tab.get("is_image_table"):
-                uncertainties.append(
-                    {
-                        "code": "image_based_table",
-                        "severity": "high",
-                        "pages": tab["pages"], "table_id": tab["table_id"], "bbox": tab.get("bbox"),
-                        "message": f"{tab['table_id']} ({tab.get('caption') or 'unlabeled'}) is a raster image table requiring OCR/vision review.",
-                        "crop_path": tab.get("crop_path"),
-                    }
-                )
-        for eq in formulas.get("display_equations", []):
-            if eq.get("has_complex_2d_layout"):
-                advisories.append(
-                    {
-                        "code": "complex_2d_formula",
-                        "severity": "info",
-                        "pages": [eq["page"]],
-                        "eq_id": eq["eq_id"],
-                        "message": f"{eq['eq_id']} has multi-row 2D math layout; verify stacked fractions/matrices against crop.",
-                        "crop_path": eq.get("crop_path"),
-                    }
-                )
-
-        # Determine honest overall status (only genuine limits demote status to partial/unverifiable)
-        total_blocks = len(layout_data.get("blocks", []))
-        blocking_codes = {
-            "ocr_unavailable", "ocr_failed", "ocr_empty", "ocr_low_confidence",
-            "image_based_table", "garbled_font_cid", "scanned_no_text",
-            "hybrid_mixed_pages", "disordered_page_numbers", "duplicate_printed_pages",
-            "page_limit",
-        }
-        has_blocking_uncertainty = any(
-            u.get("code") in blocking_codes or u.get("severity") in ("high", "critical", "medium")
-            for u in uncertainties
-        )
-        all_pages_unreadable = (
-            diagnostics["analyzed_pages"] > 0
-            and total_blocks == 0
-            and any(u["code"] in ("scanned_no_text", "ocr_unavailable", "ocr_failed") for u in uncertainties)
-        )
-        if all_pages_unreadable:
-            status = "unverifiable"
-        elif has_blocking_uncertainty:
-            status = "partial"
-        else:
-            status = "success"
-
-        doc_data = {
-            "schema_version": "1.0.0",
-            "source_file": str(pdf_path),
-            "status": status,
-            "diagnostics": diagnostics,
-            "metadata": structure["metadata"],
-            "sections": structure["sections"],
-            "blocks": layout_data["blocks"],
-            "headers_footers": layout_data["headers_footers"],
-            "marginalia": layout_data["marginalia"],
-            "footnotes": layout_data["footnotes"],
-            "tables": tables,
-            "figures": structure["figures"],
-            "formulas": formulas,
-            "references": structure["references"],
-            "uncertainties": uncertainties,
-            "advisories": advisories,
-            "change_log": layout_data["change_log"],
-        }
-
-    # Write all output artifacts
-    write_json_atomic(out_path / "document.json", doc_data)
-    write_json_atomic(out_path / "document_summary.json", _build_compact_summary(doc_data))
-    write_text_lf(out_path / "full_text.md", _render_markdown(doc_data))
-    write_json_atomic(out_path / "tables.json", doc_data["tables"])
-    write_text_lf(out_path / "tables.html", _render_tables_html(doc_data["tables"]))
-    write_text_lf(out_path / "tables.md", _render_tables_markdown(doc_data["tables"]))
-    write_json_atomic(out_path / "formulas.json", doc_data["formulas"])
-    return doc_data
+        import pdfplumber
+        with pdfplumber.open(path) as doc:
+            doc.pages[page-1].to_image(resolution=dpi,force_mediabox=True).original.save(out)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Parse a scientific PDF into structured provenance-bound outputs.")
-    parser.add_argument("--pdf", required=True, help="Input PDF path.")
-    parser.add_argument("--out", required=True, help="Output directory for parsed artifacts.")
-    parser.add_argument("--ocr", choices=("auto", "always", "off"), default="auto", help="Adaptive OCR policy.")
-    parser.add_argument("--crops", action="store_true", help="Save PNG crops for image tables, complex equations, and OCR pages.")
-    parser.add_argument("--max-pages", type=int, default=None, help="Optional maximum page limit.")
-    args = parser.parse_args()
+def ocr_page(path, rec, dest, lang):
+    import csv,io
+    n=rec["page"]; img=dest/f"p{n:03d}-ocr.png"
+    render(path,n,img,200)
+    available=command(["tesseract","--list-langs"]).decode("utf8","replace").splitlines()
+    selected="+".join(x for x in lang.split("+") if x in available)
+    if not selected:
+        raise ValueError("No requested OCR language pack installed: "+lang)
+    data=command(["tesseract",img,"stdout","-l",selected,"--psm","3","tsv"],65)
+    with img.open("rb") as source:
+        width,height=struct.unpack(">II",source.read(24)[16:24])
+        sx,sy=rec["width"]/width,rec["height"]/height
+    words=[]
+    for row in csv.DictReader(io.StringIO(data.decode("utf8","replace")),delimiter="\t",quoting=csv.QUOTE_NONE):
+        if row["level"]!="5" or not (row.get("text") or "").strip(): continue
+        x,y,w,h=(int(row[k]) for k in ("left","top","width","height"))
+        words.append(dict(text=row["text"],bbox=box([x*sx,y*sy,(x+w)*sx,(y+h)*sy]),size=round(h*sy,2),
+                          confidence=round(float(row["conf"]),1)))
+    if not words:
+        raise ValueError("OCR produced no words")
+    if rec["lines"]:
+        rec["native_lines_before_ocr"]=rec["lines"]
+    rec["lines"]=group_lines(words,rec["width"],rec["tables"])
+    rec["method"] += "+tesseract:"+selected
+    rec["ocr_image"]=img.name
+    rec["warnings"].append("OCR transcription; verify numeric signs, subscripts, and low-confidence words against the page image.")
 
-    doc = run_parse_pipeline(
-        args.pdf,
-        args.out,
-        ocr_mode=args.ocr,
-        save_crops=args.crops,
-        max_pages=args.max_pages,
-    )
-    print(json.dumps({"status": doc["status"], "out_dir": str(args.out), "blocks": len(doc["blocks"]), "tables": len(doc["tables"])}, ensure_ascii=False))
-    return 0
+
+def preview(path, rec, dest):
+    n=rec["page"]; original=dest/f"p{n:03d}-source.png"; overlay=dest/f"p{n:03d}-order.png"
+    render(path,n,original)
+    rec["source_image"]=original.name
+    from PIL import Image,ImageDraw
+    with Image.open(original) as src:
+        im=src.convert("RGB")
+    sx,sy=im.width/rec["width"],im.height/rec["height"]
+    d=ImageDraw.Draw(im)
+    for i,line in enumerate(rec["lines"],1):
+        x,y,r,b=line["bbox"]; coords=(round(x*sx),round(y*sy),round(r*sx),round(b*sy))
+        color="#a0522d" if line["role"].startswith("running_") else "#00798c"
+        d.rectangle(coords,outline=color,width=1)
+        d.text((max(0,coords[0]-19),coords[1]),str(i),fill=color)
+    for t in rec["tables"]:
+        for cell in t["cells"]:
+            x,y,r,b=cell["bbox"]; d.rectangle((x*sx,y*sy,r*sx,b*sy),outline="#ad3c70",width=2)
+    im.save(overlay);rec["source_image"]=original.name;rec["order_overlay"]=overlay.name
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def front_matter(page):
+    """Expose verifiable title/byline candidates in the title-to-abstract region."""
+    fields={k:[] for k in ("title","authors","affiliations","contact","unclassified_byline")}
+    lines=[l for l in page["lines"] if not l["role"].startswith("running_")]
+    title_indices=[i for i,l in enumerate(lines) if l["role"]=="title"]
+    for i,l in enumerate(lines):
+        text=l["text"].strip()
+        def item():
+            return {"id":l["id"],"page":page["page"],"bbox":l["bbox"],"text":l["text"]}
+        if l["role"]=="title":
+            fields["title"].append(item())
+            continue
+        if (l["role"]=="heading" or re.match(r"^(?:abstract\b|summary\b|keywords\b|摘要|引言|关键词)",text,re.I)
+                or l["bbox"][1]>page["height"]*0.48):
+            if not title_indices or i>title_indices[0]:
+                break
+        if title_indices and i<=title_indices[-1]:
+            continue
+        if re.match(r"^(?:authors?\b|by\b|作者)\s*[:：]?",text,re.I):
+            fields["authors"].append(item())
+        elif re.search(r"[\w.+-]+@[\w.-]+|corresponding author|通讯作者",text,re.I):
+            fields["contact"].append(item())
+        elif re.search(r"\b(?:university|institute|department|laborator(?:y|ies)|faculty|school of)\b|大学|研究所|实验室|学院",text,re.I):
+            fields["affiliations"].append(item())
+        elif title_indices and l["role"]=="body":
+            fields["unclassified_byline"].append(item())
+    return fields
+
+def parse(path, dest, *, backend="auto", ocr="auto", lang="chi_sim+eng", previews=False, budget=8):
+    dest.mkdir(parents=True,exist_ok=True)
+    digest=hashlib.sha256(path.read_bytes()).hexdigest()
+    report={"schema":"paper-layout-reader/1","input":path.name,"sha256":digest,
+            "coordinates":"PDF points, origin top-left; page is physical and 1-based",
+            "status":"unable_to_determine","pages":[],"warnings":[]}
+    for method,fn in [("pdfplumber",plumber_pages),("poppler",poppler_pages)]:
+        if backend not in ("auto",method): continue
+        try:
+            report["pages"]=fn(path)
+            if not report["pages"]: raise ValueError("no pages")
+            break
+        except Exception as e:
+            report["warnings"].append(f"{method}: {type(e).__name__} {str(e)[:300]}")
+    pages=report["pages"]; ocr_count=0
+    for p in pages:
+        text="".join(l["text"] for l in p["lines"])
+        bad=text.count("\ufffd")+sum(len(m[0]) for m in re.finditer(r"\(cid:\d+\)",text))
+        needs=not text.strip() or (bad and bad/max(1,len(text))>.04) or (len(text)<24 and p["images"])
+        if needs:
+            p["warnings"].append("Sparse or undecodable native text; inspect original page.")
+            if ocr=="auto" and shutil.which("tesseract") and ocr_count<budget:
+                ocr_count+=1
+                try: ocr_page(path,p,dest,lang)
+                except Exception as e: p["warnings"].append("OCR unavailable: "+str(e)[:220])
+            p["needs_review"]=True
+        for line in p["lines"]:
+            if re.search(r"\(cid:\d+\)|\ufffd|[\x00-\x08\x0b\x0c\x0e-\x1f]",line["text"]):
+                line["uncertainty"]="Unmapped glyph; inspect these coordinates against the source image."
+        if any(l.get("uncertainty") for l in p["lines"]):
+            p["needs_review"]=True
+            p["warnings"].append("One or more lines contain unmapped glyphs; their boxes are flagged in the ledger.")
+        aligned_tables(p)
+    classify(pages)
+    if pages:
+        report["front_matter"]=front_matter(pages[0])
+    for p in pages:
+        if previews or p.get("needs_review"):
+            try: preview(path,p,dest)
+            except Exception as e: p["warnings"].append("Preview unavailable: "+str(e)[:220])
+    usable=any(p["lines"] for p in pages)
+    report["status"]=("partial" if any(p.get("needs_review") for p in pages) else "success") if usable else "unable_to_determine"
+    save(dest/"document.json",report)
+    markdown=[f"# {path.name}","",f"SHA-256: {digest}"]
+    for p in pages:
+        markdown+=["",f'## Page {p["page"]}',""]
+        for l in p["lines"]:
+            if not l["role"].startswith("running_"):
+                markdown.append(f'[{l["id"]} · {l["role"]}] {l["text"]}  ')
+        for t in p["tables"]:
+            markdown+=["",f'[{t["id"]}]',*(str(r) for r in t["rows"])]
+        markdown += ["",*("> "+w for w in p["warnings"])]
+    (dest/"reading.md").write_text("\n".join(markdown),encoding="utf-8")
+    return report
+
+
+if __name__=="__main__":
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("pdf",type=Path); cli.add_argument("--out",type=Path,required=True)
+    cli.add_argument("--backend",choices=["auto","pdfplumber","poppler"],default="auto")
+    cli.add_argument("--ocr",choices=["auto","never"],default="auto"); cli.add_argument("--lang",default="chi_sim+eng")
+    cli.add_argument("--preview",action="store_true"); cli.add_argument("--ocr-pages",type=int,default=8)
+    a=cli.parse_args()
+    if not a.pdf.is_file(): cli.error("Input file missing: "+str(a.pdf))
+    result=parse(a.pdf,a.out,backend=a.backend,ocr=a.ocr,lang=a.lang,previews=a.preview,budget=a.ocr_pages)
+    print(json.dumps({"status":result["status"],"pages":len(result["pages"]),"output":str(a.out/"document.json")},ensure_ascii=False))
+    sys.exit(2 if result["status"]=="unable_to_determine" else 0)
