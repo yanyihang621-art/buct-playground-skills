@@ -1,40 +1,30 @@
-# 阅读 03 · 文献翻译
+# 阅读03｜科研文献逐段翻译（`paper-translation-ledger`）
 
-将论文或指定范围译成可编辑的逐段双语稿。支持 PDF、Markdown、TXT、DOCX 和含原文的 JSON。PDF 保留页码与版面定位，结构化文本保留段落或字段定位。三个运行步骤和 Harbor 路径见 [SKILL.md](SKILL.md)。
+本 Skill 面向科研文献指定章节、页码或全文的精准翻译任务，用于交付流畅可读的目标语连续译稿、可逐段回溯原文定位的双语对照稿、术语依据与确定性核验记录。
 
-## 在本地运行
+## 目录结构
 
-需要 Python 3.10+。处理 PDF 依赖 PyMuPDF、pdfplumber 与 pypdf，词库使用 PyYAML，扫描件可使用 Pillow、pytesseract 及系统 Tesseract（安装相应源语言识别数据）。本地验证使用 PyMuPDF 1.27.2.3、pdfplumber 0.11.10、pypdf 6.13.2、Pillow 12.2.0、PyYAML 6.0.3。可用 `python -m pip install pymupdf pdfplumber pypdf pillow pyyaml pytesseract` 安装 Python 依赖，Harbor 使用镜像预装环境。本例用一行合成原文演示术语、数字、草稿和合同。
+- `SKILL.md`：Skill 主入口，定义完整工作流、术语/事实锁定、语义复核、异常处理与交付规范。
+- `workflow.md`：紧凑操作速查卡，汇总常用命令、字段映射与格式导出要点。
+- `scripts/`：纯 Python 3.9+ 标准库脚本，提供原文建表（`inventory.py` / `jats.py`）、锁定与审计（`ledger.py` / `decimal_forms.py` / `decision_language.py` / `logic_language.py`）、长文分批（`batches.py`）、TMX 复用（`memory.py`）、原版式导出与预览（`publish_word.py` / `render_word.py` / `publish_text.py`）及契约核验（`case_output.py` / `check_result.py`）。
+- `examples/`：原创双段接口示例与故障注入自检（`demo.py`），以及离线分批与翻译记忆复用练习（`reuse.md`）。
 
-```sh
-python3 -B scripts/prepare.py --input examples --case examples/example_case.json --work /tmp/r03-demo/work --out /tmp/r03-demo/out
-python3 -B scripts/read_batch.py --work /tmp/r03-demo/work --start 0
-python3 -B scripts/finalize.py --input examples --case examples/example_case.json --work /tmp/r03-demo/work --out /tmp/r03-demo/out --translations-json examples/example_draft.json --strict
+## 运行环境与依赖
+
+- **基础运行**：Python 3.9 及以上版本（核心脚本仅依赖标准库，无需外部模型 API 密钥）。
+- **PDF 原文提取与扫描页渲染**：Poppler（`pdftotext`、`pdftoppm`）或 Python 包 `pdfminer.six`。
+- **Word 版式预览**：LibreOffice（`soffice`/`libreoffice`）或 Windows 环境下的 Microsoft Word（需可选包 `pywin32`）。
+
+## 快速运行最小示例
+
+进入包含 `SKILL.md` 的目录，指定一个**空目录**作为输出位置运行（本示例为原创接口演示，不代表正式案例结果）：
+
+```bash
+python3 examples/demo.py --out demo-run
 ```
 
-[示例输入](examples/example_case.json) · [译者草稿](examples/example_draft.json) · [示例输出](examples/example_result.json)
+运行后查看 `demo-run/bilingual.md`（逐段原译对照）、`demo-run/translation.md`（目标语连续稿）与 `demo-run/audit.json`（校验报告）。示例会自动验证段落覆盖、数值归属、公式与引文保护、以及语义复核标记。
 
-在仅装有 Poppler 的环境中，脚本可用 `pdftotext` 读取 PDF 文字层。此模式提供 PDF 的物理页码及页内文本位置。多栏阅读顺序、公式排版和图表需要对原页复核，缺少文字层的页面会单独标出。
+## 职责边界与说明
 
-## 换一篇论文
-
-将原材料和 `case.json` 放在输入目录，使用 `target_file` 指向论文。可用 `translation_scope` 限定章节、页码或原段号，自然语言任务放入同目录 `task.md`。每个案例使用独立的工作、输出目录。
-
-案例词表可写作 `{"custom_glossary":{"upper layer":"上层"}}`，也可提供含 `source_term` 和 `target_zh` 的条目数组，或在 `entries` 中给出数组。空词表可省略或填 `null`。外部词表可通过 `glossary_file` 或有词表角色的输入文件提供。个别条目缺失译名时，核验报告会给出词表来源和条目序号，其余有效译名仍然生效。
-
-每个待译段都有稳定 ID。草稿记录 `segment_id`、`target_text`，按需补充逐句译文、译法依据及不确定标记。大窗受预计源文及译文长度约束。跨页段的证据保留多个位置，费用与时间取决于材料和模型。扫描全文、严重损坏的公式，以及技术名词释义存在多种可能的场合需要人工回看。
-
-`result.json` 按案例合同输出字段。通常 `translation/bilingual.md` 供阅读，`glossary.json` 区分指定译名和候选译名，`qa_report.json` 指出可定位的问题；三者位于同一交付子目录。需单语稿、HTML 或完整 JSON 时在案例中声明。完整解析索引及详细核验数据保存在工作目录。原始单命令入口仍可运行：
-
-```sh
-python3 -B scripts/build_translation_result.py --input examples --case examples/example_case.json --work-dir /tmp/r03-legacy/work --result-out /tmp/r03-legacy/out/result.json --translations-json examples/example_draft.json --summary
-```
-
-## 验证与维护
-
-```sh
-python3 -B scripts/self_test.py --out-dir /tmp/r03-selftest --compare-baseline
-python3 -B scripts/semantic_regression.py --out-dir /tmp/r03-semantics
-```
-
-词表条目维护在 [terminology_seed.yaml](schemas/terminology_seed.yaml)。解读升降分、真实论文的对照范围及可重复的质量测试见 [本地验证](benchmarks/validator_benchmark.md)。示例为合成输入，大会固定案例由平台评测。
+处理真实论文时，实际翻译、术语选定与语义核验由调用本 Skill 的 Agent 或译者完成，脚本负责原文定位建表、保护标记回填、确定性审计与原版式导出。遇到无文字层扫描件、图片型公式或不支持的 Office Math 结构时，脚本会显式写入 `source_issue` 以提示人工核查。详细流程与限制见 `SKILL.md`。
