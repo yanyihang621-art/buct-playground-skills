@@ -33,7 +33,7 @@ description: 从科研文献提取可独立核验的原子化科学断言（Nano
 ### 4. 账本核验、复审与 Nanopublication 导出
 通过确定性校验后，对每条通过校验的断言及其全部引文再做一次人工语义终审（复查主宾方向、限定词、物理单位与范围归属）：
 - **序列化规范**：按任务指定形态交付结果；JSON 断言账本需清晰区分断言本体、来源依据（provenance）与发布元数据（publication metadata）。
-- **RDF / TriG 规范**：当任务要求 RDF/TriG 导出时，依照 [Nanopublication Guidelines](https://nanopub.net/docs/guidelines/) 明确划分 `head`、`assertion`、`provenance` 与 `publication-info` 四个命名图（科学断言归属写入 provenance，本次抽取记录的创建元数据写入 publication-info）。本地辅助 ID 仅限本地使用，仅在原文献或任务清单明确已知时才填写版本关联或替代链接（supersession link）。
+- **RDF / TriG 规范**：当任务要求 RDF/TriG 导出时，依照 Nanopublication 四图规范（Nanopublication Guidelines）明确划分 `head`、`assertion`、`provenance` 与 `publication-info` 四个命名图（科学断言归属写入 provenance，本次抽取记录的创建元数据写入 publication-info）。本地辅助 ID 仅限本地使用，仅在原文献或任务清单明确已知时才填写版本关联或替代链接（supersession link）。
 
 ---
 
