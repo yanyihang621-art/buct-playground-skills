@@ -1,183 +1,157 @@
-"""Validate and query evidence-backed edges and nodes in a literature graph."""
+#!/usr/bin/env python3
+"""query_graph.py — 图谱查询：按实体/关系/文档取子图，全部结果带证据。
 
+用法: python3 query_graph.py graph.json <查询文件 queries.json> --out answers.json
+
+queries.json: [{"id","question","type":"entity|relation|document|path2","param":"..."}]
+  entity    param=实体名或id → 其一跳邻居子图（入+出），每边带证据与置信度;
+  relation  param=关系词 → 该关系类型的全部边（示例至多 20 条）;
+  document  param=文档名 → 该文档贡献的全部节点与边;
+  path2     param="A::B" → A 到 B 的两跳路径（A→X→B），每段带证据;
+无法回答的查询如实标 answerable:false + 原因（实体不存在/无路径/关系无实例）。
+"""
 import argparse
-from collections import defaultdict
-from itertools import islice
 import json
-import re
-from pathlib import Path
-import unicodedata
+import os
 
 
-QUERY_FIELDS = {"subject", "object", "predicate", "source_id", "conditions"}
-DIRECTIONS = {"out": ("subject", "object"), "in": ("object", "subject")}
-MAX_ROUTES = 100
-
-
-def text(value):
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("expected nonempty text")
-    return " ".join(unicodedata.normalize("NFC", value).split())
-
-
-def records(rows):
-    by_id = {}
-    for row in rows:
-        identifier = text(row["id"])
-        if identifier in by_id:
-            raise ValueError(f"duplicate ID: {identifier}")
-        by_id[identifier] = row
-    return by_id
-
-
-def contains_quote(passage, quote):
-    left = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", quote) else ""
-    right = r"(?![A-Za-z0-9_])" if re.search(r"[A-Za-z0-9_]$", quote) else ""
-    if quote[0].isascii() and quote[0].isdigit():
-        left += r"(?<![0-9][.,])(?<![+−-])"
-    if quote[-1].isascii() and quote[-1].isdigit():
-        right += r"(?![.,][0-9])"
-    return re.search(left + re.escape(quote) + right, passage) is not None
-
-
-def verify_evidence(owner, sources):
-    verified_sources = set()
-    if not owner["evidence"]:
-        raise ValueError(f"{owner['id']}: missing evidence")
-    for evidence in owner["evidence"]:
-        source_id = text(evidence["source_id"])
-        paragraph = text(evidence["paragraph_id"])
-        source = sources.get(source_id)
-        passage = source["passages"].get(paragraph) if source else None
-        if passage is None or not contains_quote(text(passage), text(evidence["quote"])):
-            raise ValueError(f"{owner['id']}: quote does not match {source_id}/{paragraph}")
-        verified_sources.add(source_id)
-    return verified_sources
-
-
-def query_filters(owner, filters):
-    if not isinstance(filters, dict) or not filters or set(filters) - QUERY_FIELDS:
-        raise ValueError(f"{owner}: supply recognized, nonempty filters")
-    return {field: text(value) for field, value in filters.items()}
-
-
-def edge_matches(edge, filters):
-    for field, value in filters.items():
-        actual = edge.get(field)
-        if not isinstance(actual, str) or not actual.strip() or text(actual) != value:
-            return False
-    return True
-
-
-def query_path(query_id, query, edges, nodes):
-    start = text(query["start"])
-    allow_switch = query.get("allow_cross_source", False)
-    if start not in nodes or type(allow_switch) is not bool or "filters" in query:
-        raise ValueError(f"{query_id}: provide a valid start, a Boolean allow_cross_source and per-step filters")
-    path = query["path"]
-    if not isinstance(path, list) or len(path) != 2:
-        raise ValueError(f"{query_id}: a path has exactly two steps")
-    steps = []
-    for step in path:
-        direction = text(step["direction"])
-        if direction not in DIRECTIONS:
-            raise ValueError(f"{query_id}: direction must be out or in")
-        steps.append({"direction": direction, "filters": query_filters(query_id, step["filters"])})
-    (first_in, first_out), (second_in, second_out) = (DIRECTIONS[step["direction"]] for step in steps)
-
-    def may_switch(middle):
-        return allow_switch and text(nodes[middle]["scope"]) == "concept"
-
-    # Index the second hop by the middle node and by source when switching is disallowed.
-    second_hops = defaultdict(list)
-    for key, edge in edges.items():
-        if edge_matches(edge, steps[1]["filters"]):
-            middle, source = text(edge[second_in]), text(edge["source_id"])
-            second_hops[middle, None if may_switch(middle) else source].append((key, edge))
-
-    def routes():
-        for key, edge in edges.items():
-            if text(edge[first_in]) != start or not edge_matches(edge, steps[0]["filters"]):
-                continue
-            middle, source = text(edge[first_out]), text(edge["source_id"])
-            for next_key, next_edge in second_hops.get((middle, None if may_switch(middle) else source), ()):
-                if key != next_key:
-                    yield {"node_ids": [start, middle, text(next_edge[second_out])], "edge_ids": [key, next_key],
-                           "source_ids": [source, text(next_edge["source_id"])]}
-
-    matches = list(islice(routes(), MAX_ROUTES + 1))
-    kept = matches[:MAX_ROUTES]
-    return {"id": query_id, "start": start, "path": steps, "allow_cross_source": allow_switch,
-            "status": "matched" if kept else "no_match", "truncated": len(matches) > MAX_ROUTES, "routes": kept,
-            "edges": [edges[key] for key in dict.fromkeys(key for route in kept for key in route["edge_ids"])],
-            "nodes": [nodes[key] for key in dict.fromkeys(key for route in kept for key in route["node_ids"])]}
-
-
-def run(graph):
-    sources = records(graph["sources"])
-    nodes = records(graph["nodes"])
-    edges = records(graph["edges"])
-    queries = records(graph["queries"])
-    if not sources or "concept" in sources or not nodes or not queries:
-        raise ValueError("sources, nodes and queries are required; concept is reserved for node scope")
-
-    node_sources = {}
-    for node_id, node in nodes.items():
-        text(node["label"])
-        scope = text(node["scope"])
-        supports = verify_evidence(node, sources)
-        if scope != "concept" and supports != {scope}:
-            raise ValueError(f"{node_id}: instance evidence must match its source scope")
-        node_sources[node_id] = supports
-
-    for edge_id, edge in edges.items():
-        source_id = text(edge["source_id"])
-        text(edge["predicate"])
-        if verify_evidence(edge, sources) != {source_id}:
-            raise ValueError(f"{edge_id}: edge evidence must match its source scope")
-        for field in ("subject", "object"):
-            node_id = text(edge[field])
-            if node_id not in node_sources or source_id not in node_sources[node_id]:
-                raise ValueError(f"{edge_id}: node {node_id} lacks evidence in source {source_id}")
-
-    results = []
-    for query_id, query in queries.items():
-        if "path" in query:
-            results.append(query_path(query_id, query, edges, nodes))
-            continue
-        filters = query_filters(query_id, query["filters"])
-        matches = [edge for edge in edges.values() if edge_matches(edge, filters)]
-        matched_nodes = dict.fromkeys(text(edge[field]) for edge in matches for field in ("subject", "object"))
-        results.append({
-            "id": query_id, "filters": filters, "status": "matched" if matches else "no_match",
-            "edges": matches, "nodes": [nodes[node_id] for node_id in matched_nodes],
-        })
-    coverage = {}
-    for source_id in sources:
-        coverage[source_id] = {
-            "node_ids": [key for key, support in node_sources.items() if source_id in support],
-            "edge_ids": [key for key, edge in edges.items() if text(edge["source_id"]) == source_id],
-            "matching_query_ids": [row["id"] for row in results
-                                   if any(text(edge["source_id"]) == source_id for edge in row["edges"])],
-        }
-    return {"sources": len(sources), "nodes": len(nodes), "edges": len(edges), "queries": results,
-            "source_coverage": coverage}
+def neighbors(graph_doc, query_key):
+    """Resolve an entity by ID, name, or alias and return its 1-hop incoming/outgoing subgraphs."""
+    node_ids = {node["id"] for node in graph_doc["nodes"]}
+    name_index = {}
+    for node in graph_doc["nodes"]:
+        name_index.setdefault(node["name"], node["id"])  # 先出现者优先（重复节点是待合并状态，validate 会列出）
+        for alias in node.get("aliases", []):
+            name_index.setdefault(alias, node["id"])
+    target_id = query_key if query_key in node_ids else name_index.get(query_key)
+    if not target_id:
+        return None
+    outgoing = [edge for edge in graph_doc["edges"] if edge["subject"] == target_id]
+    incoming = [edge for edge in graph_doc["edges"] if edge["object"] == target_id]
+    return {
+        "entity": target_id,
+        "out": [
+            {
+                "predicate": edge["predicate"],
+                "to": edge["object"],
+                "evidence": (edge.get("evidence_quote") or "")[:120],
+                "source": edge.get("source_doc"),
+                "confidence": edge.get("confidence"),
+            }
+            for edge in outgoing
+        ],
+        "in": [
+            {
+                "predicate": edge["predicate"],
+                "from": edge["subject"],
+                "evidence": (edge.get("evidence_quote") or "")[:120],
+                "source": edge.get("source_doc"),
+                "confidence": edge.get("confidence"),
+            }
+            for edge in incoming
+        ],
+    }
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("graph", type=Path)
-    parser.add_argument("--out", required=True, type=Path)
-    args = parser.parse_args()
-    try:
-        if args.graph.resolve() == args.out.resolve():
-            raise ValueError("input and output paths must differ")
-        result = run(json.loads(args.graph.read_text(encoding="utf-8-sig")))
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps({key: (len(value) if key == "queries" else value) for key, value in result.items()}))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        parser.error(str(error))
+    """Execute entity, relation, document, and path2 graph queries and write structured answers."""
+    cli = argparse.ArgumentParser()
+    cli.add_argument("graph_json")
+    cli.add_argument("queries_json")
+    cli.add_argument("--out", required=True)
+    parsed_args = cli.parse_args()
+
+    with open(parsed_args.graph_json, encoding="utf-8") as graph_handle:
+        graph_doc = json.load(graph_handle)
+    with open(parsed_args.queries_json, encoding="utf-8") as queries_handle:
+        query_list = json.load(queries_handle)
+
+    answers = []
+    for query_item in query_list:
+        query_type, query_param = query_item.get("type"), query_item.get("param", "")
+        answer_record = {"id": query_item.get("id"), "question": query_item.get("question"), "type": query_type}
+
+        if query_type == "entity":
+            neighbor_data = neighbors(graph_doc, query_param)
+            if not neighbor_data:
+                answer_record.update(answerable=False, reason=f"实体「{query_param}」不在图谱中（含别名检索）")
+            else:
+                answer_record.update(answerable=True, **neighbor_data)
+        elif query_type == "relation":
+            matched_edges = [edge for edge in graph_doc["edges"] if edge.get("predicate") == query_param][:20]
+            answer_record.update(
+                answerable=bool(matched_edges),
+                reason=None if matched_edges else f"关系「{query_param}」无实例",
+                edges=[
+                    {field: edge.get(field) for field in ("subject", "predicate", "object", "source_doc", "confidence")}
+                    for edge in matched_edges
+                ],
+            )
+        elif query_type == "document":
+            doc_node_ids = [node["id"] for node in graph_doc["nodes"] if node.get("source_doc") == query_param]
+            doc_edges = [edge for edge in graph_doc["edges"] if edge.get("source_doc") == query_param]
+            answer_record.update(
+                answerable=bool(doc_node_ids or doc_edges),
+                nodes=len(doc_node_ids),
+                edges=len(doc_edges),
+                reason=None if (doc_node_ids or doc_edges) else f"文档「{query_param}」无贡献记录",
+                edge_list=[
+                    {field: edge.get(field) for field in ("id", "subject", "predicate", "object")}
+                    for edge in doc_edges[:30]
+                ],
+            )
+        elif query_type == "path2":
+            start_key, _, end_key = query_param.partition("::")
+            start_sub, end_sub = neighbors(graph_doc, start_key), neighbors(graph_doc, end_key)
+            if not start_sub or not end_sub:
+                answer_record.update(answerable=False, reason="路径端点实体不存在")
+            else:
+                bridge_ids = {item["to"] for item in start_sub["out"]} & {item["from"] for item in end_sub["in"]}
+                paths = []
+                for mid_id in bridge_ids:
+                    hop1_edge = next(
+                        edge
+                        for edge in graph_doc["edges"]
+                        if edge["subject"] == start_sub["entity"] and edge["object"] == mid_id
+                    )
+                    hop2_edge = next(
+                        edge
+                        for edge in graph_doc["edges"]
+                        if edge["subject"] == mid_id and edge["object"] == end_sub["entity"]
+                    )
+                    paths.append({
+                        "via": mid_id,
+                        "step1": {
+                            "predicate": hop1_edge["predicate"],
+                            "evidence": (hop1_edge.get("evidence_quote") or "")[:120],
+                        },
+                        "step2": {
+                            "predicate": hop2_edge["predicate"],
+                            "evidence": (hop2_edge.get("evidence_quote") or "")[:120],
+                        },
+                    })
+                answer_record.update(
+                    answerable=bool(paths),
+                    reason=None if paths else "两跳内无路径",
+                    paths=paths[:10],
+                )
+        else:
+            answer_record.update(answerable=False, reason=f"未知查询类型 {query_type}")
+        answers.append(answer_record)
+
+    query_result = {
+        "answers": answers,
+        "stats": {"total": len(answers), "answerable": sum(1 for item in answers if item.get("answerable"))},
+    }
+    _write(parsed_args.out, query_result)
+    print(f"queries={query_result['stats']['total']} answerable={query_result['stats']['answerable']}")
+
+
+def _write(dest_path, payload):
+    """Ensure parent directory exists and write JSON output in UTF-8."""
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    with open(dest_path, "w", encoding="utf-8") as out_handle:
+        json.dump(payload, out_handle, ensure_ascii=False, indent=1)
 
 
 if __name__ == "__main__":
