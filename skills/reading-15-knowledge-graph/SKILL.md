@@ -1,63 +1,61 @@
 ---
-name: paper-knowledge-graph-builder
-description: 文献知识图谱构建：从一组科研论文中抽取受控实体（10 类受控类型）与语义关系（受控词表），完成逐字证据绑定与原文回查、别名对齐及合并记录、跨文献冲突清单整理、四格式图谱导出（CSV/GraphML/JSON-LD/JSON）、四模板查询（实体邻居/关系实例/文档贡献/两跳路径）与增量更新（保留既有编号）。当任务涉及基于论文构建图谱、抽取实体与关系、别名归一、来源绑定、图谱查询或增量合并时触发。严禁凭常识补全实体，不将共现直接当作关系，不擅自裁决文献冲突。
+name: literature-evidence-graph
+description: Construct and query an evidence-bound knowledge graph across one or multiple scientific papers. Activate for literature entity/relation extraction, cross-paper alias alignment, paragraph-level provenance, conflict-preserving graph export, incremental graph updates, or evidence-grounded queries. Skip triggering for single-paper summaries, general question answering, or bibliographic formatting that does not require a graph deliverable.
 ---
 
-# 文献图谱构建台（paper KG builder）
+# Literature Evidence Graph
 
-将一组论文整理为**抽得准、连得对、对得齐、查得到回得去**的证据绑定知识图谱。核心机制为**受控 Schema + 逐字证据回查 + 别名对齐 + 冲突双边保留**——图谱应作为原文证据的精确索引，而非模型的自由联想。
+Transform the supplied scientific papers into a queryable knowledge graph without introducing unsupported facts from prior knowledge. The Agent conducts semantic reading, while the bundled stdlib Python utility indexes paragraphs, checks verbatim quotations, exports graph files, and runs queries. No network access or external libraries are needed.
 
-## 适用边界
+## Required workflow
 
-- 适用范围：单篇或多篇论文的实体/关系抽取、别名归一、来源绑定、图谱导出检索及新文献增量合并。
-- 不适用范围：缺少原文材料的开放概念发散、单纯共现连边、依据模型记忆进行的“领域常识”补全。
-- 输入定位：读取 `/input/case.json` 与 `/input/task.md` 并定位论文材料（PDF 须先提取全文文本，每篇以 `<dockey>.txt` 存入语料目录）。若缺乏有效输入材料，应标为 `blocked`。
+1. **Inspect the actual contract and source files.** Read `/input/case.json`, `/input/task.md`, `corpus-manifest.json`, the paper inputs, and any original output contract. Capture the exact `case_id`, every original `output_contract` key and type, required entity/relation categories, and target queries. Attribute root `DOI`, `title`, and `authors` strictly to the primary paper, and consult the secondary paper's dedicated manifest entry and text. Never count alternate file formats of a single paper as distinct studies.
+2. **Persist an honest partial result early.** Inside `/app/output`, initialize `result.json` carrying the original contract keys and `case_id`; mark its status as `partial` (or the contract's corresponding partial state) alongside current limits rather than writing a placeholder success. Use `/app/work` for intermediate files and keep final deliverables inside `/app/output`.
+3. **Index source paragraphs.** Determine this Skill's runtime directory as `SKILL_DIR` (the evaluation platform mounts it at `/skills/weekly-skill`), then execute:
 
-## 阶段 0：语料准备与抽取（脚本 + 模型）
+   ```bash
+   python3 "$SKILL_DIR/scripts/graph_tool.py" index --input-dir /input --output /app/work/material-index.json
+   ```
 
-- 将每篇论文的全文文本导出并保存为 `<dockey>.txt`（`dockey` 取稳定引用键或文件名主干）；
-- 由模型逐篇抽取 `graph.json` 片段（具体 Schema 见 `references/schema.md`）：包括节点字段（`name`/`type`/`aliases`/`source_doc`/`evidence_quote`/`loc`）与边字段（`subject`/`predicate`/`object`/`qualifier`/`source_doc`/`evidence_quote`/`evidence_type`/`confidence`）；
-- **抽取纪律**：每个实体都必须真实出自对应的来源文档；每条边均须提供逐字证据片段；共现句不建边；无法充分确认的边标注 `confidence=low` 并写明 `confidence_basis`。
+   Read the underlying papers for full interpretation and rely on the index for exact `source_id`, `paragraph_id`, and quotation text. These locators represent organization-provided JATS paragraph IDs rather than PDF page numbers. When one input file cannot be read, indexing retains the other readable paper and logs the error; proceed along a reduced `partial` workflow instead of discarding the readable subgraph. If zero usable paragraphs are recovered, keep the partial result and document the parser or material blockage without inventing locators or synthetic index records.
+4. **Author the candidate graph.** Consult `references/graph-format.md` and write `/app/work/candidate.json`. Note that `assets/synthetic-candidate.json` illustrates JSON structure only—never transfer its synthetic scientific content into an actual submission. A complete run should cover both papers, all requested entities and evidenced relations, alignment records, conflict or separate-object decisions, uncertainties, change logs, and at least three queries derived from `task.md` (or meaningful scientific queries when unspecified). A partial run must retain available metadata per paper, assign `availability` to `missing` or `unreadable` for affected papers, include only evidence-grounded nodes and edges from readable sources, state the exact manual takeover point, and run at least three meaningful queries over the partial graph. Prior to exhaustive extraction, assemble the smallest coherent evidence-backed candidate spanning both readable papers with substantive nodes/edges and at least three relevant queries, then pass it through steps 5–6 as an early checkpoint. Maintain `partial` status until every complete-run requirement is satisfied, or adhere to the reduced `partial` path whenever a paper is unavailable. Do not stop at this initial checkpoint while extraction/alignment gaps remain and budget permits.
+5. **Validate, export, and execute queries.** Write into an empty or version-isolated directory so stale files are never confused with fresh outputs:
 
-**预算规则**：每篇论文至多消耗 10 次模型请求（其中抽取占 6–8 次，校验修订占 2 次）；调用时附带 Schema 与既有实体表，避免重复新建节点。
+   ```bash
+   python3 "$SKILL_DIR/scripts/graph_tool.py" build --candidate /app/work/candidate.json --index /app/work/material-index.json --output-dir /app/output
+   ```
 
-## 阶段 1：机器校验与对齐检查（脚本执行，零模型请求）
+   When a genuine prior graph is supplied, append `--previous-graph /path/to/prior-graph.json` and retain unchanged node/edge IDs. A nonzero exit signals validation failure: inspect `/app/output/validation.json`, repair only evidence-backed candidate errors, and rerun. Where remaining issues reflect source or tool unavailability, preserve the honest partial files rather than circumventing checks.
+6. **Finalize and verify the original result contract.** Update `/app/output/result.json` using the validated graph, `query-results.json`, and `validation.json`; keep all original contract field names and types intact rather than substituting a generic structure. Populate the graph body, source/evidence locators, run status, uncertainties, and changes inside the designated keys, placing supplementary detail in the graph exports whenever the contract schema is closed. Ensure every reported `queries` answer reflects actual executed subgraphs and quotations rather than unsupported prose. Next run the deterministic contract check:
 
-```bash
-python3 /skills/weekly-skill/scripts/graph_validate.py work/graph.json <语料目录> --vocab /skills/weekly-skill/references/relations.csv --out work/validate.json
-```
+   ```bash
+   python3 "$SKILL_DIR/scripts/graph_tool.py" check-result --case /input/case.json --result /app/output/result.json --graph /app/output/graph.json --queries /app/output/query-results.json --validation /app/output/validation.json --output /app/output/final-validation.json
+   ```
 
-覆盖八类规则核验：`schema`（类型枚举与必填字段）/ `verbatim`（边证据须在对应文档中逐字命中）/ `relation`（受控关系词表）/ `entity_real`（节点名或别名必须在文档中出现）/ `direction`（端点存在性校验）/ `conflict`（同主谓跨文档指向不同宾语 → 双边保留）/ `merge_candidate`（规范化名同形 → 输出合并候选）。其中 `needs_human` 汇总 `verbatim`/`relation`/`entity_real`/`conflict` 四类人工复核项。
+   A nonzero exit indicates the final contract verification did not pass; resolve the reported field, status, or query discrepancy and rerun. Note that the contract checker verifies structure and exposure rather than scientific accuracy or query usefulness.
 
-## 阶段 2：图谱查询与多格式导出（脚本执行，零模型请求）
+   Once the first checkpoint passes both `build` and `check-result`, archive its candidate and full output set into `/app/work/checkpoint-N`. For every follow-up refinement pass—including closing remaining coverage items—target a clean `/app/work/attempt-N` directory in place of `/app/output` across steps 5–6. Promote the complete same-attempt output set into `/app/output` only after both commands succeed with exit zero, ensuring graph, query, result, and validation files are never mixed across attempts. If validation fails or remaining budget cannot cover checking and promotion, fall back to the prior verified checkpoint.
 
-```bash
-python3 /skills/weekly-skill/scripts/query_graph.py work/graph.json queries.json --out work/answers.json
-python3 /skills/weekly-skill/scripts/graph_export.py work/graph.json --outdir /app/output
-```
+## Scientific constraints
 
-- 支持四类查询模板（`entity`/`relation`/`document`/`path2`），每条命中结果均附证据片段；未命中查询须如实标记 `answerable=false` 并写明原因；
-- 统一导出 `nodes.csv`、`edges.csv`、`graph.graphml` 与 `graph.jsonld`。
+- Every substantive node and edge requires at least one evidence entry naming an independent `source_id`, exact `paragraph_id`, and short **contiguous verbatim quotation**. Keep distinct evidence entries per paper; never cite fabricated page numbers, another study's metadata, or paraphrased summaries.
+- Extract genuine researchers, materials, methods, tasks, metrics, findings, and any task-requested categories. Prefer original source phrasing for labels and aliases; minor clarification of a display label is acceptable only if the attached quote directly substantiates that object.
+- Assert an edge solely where the passage establishes its subject, predicate, object, direction, claim mode, and conditions. Mere co-occurrence does not warrant an edge. Separate direct author findings, secondary citations of prior work, hypotheses, and negations—never silently turn a literature review reference into the paper's own experimental outcome.
+- Keep experimental conditions, physical samples, model instances, datasets, and numeric findings bound to their respective paper and run. Never conflate distinct physical samples or average numbers/conditions across studies into one merged assertion. Shared method or material names alone do not establish object identity.
+- Whenever evaluating a potential cross-paper alignment, check explicit abbreviation/full-name pairs, definitions, identifiers, and surrounding context, logging `merged`, `kept_separate`, or `undetermined` with supporting quotes. Case folding and punctuation stripping assist lookup only and never prove identity. Retain contradictory claims as distinct edges accompanied by a conflict record rather than choosing a winner or averaging values without evidence.
+- Document unreported attributes and source-internal contradictions under `uncertainties`/`conflicts`. An empty query match (`no_result`) indicates **no asserted edge in the graph**, never that the source papers refute the relation.
 
-## 阶段 3：增量合并更新（存在新论文时）
+## Queries and outputs
 
-```bash
-python3 /skills/weekly-skill/scripts/incremental.py work/graph.json work/new_paper_graph.json --out work/graph_merged.json --report work/merge_report.json
-```
+The script supports `search_nodes`, `neighbors`, `paths`, and `find_relations`. Run at least three task-aligned queries. Each query output records `answered`, `no_result`, or `ambiguous`, matched identifiers, and an evidence-backed subgraph. For `ambiguous` anchors, inspect every returned candidate rather than picking one silently. Formulate the scientific conclusions inside `result.json` strictly by reading those returned subgraphs and attached conditions. Although `no_result` and `ambiguous` count as executed and remain valid when source coverage warrants them, executing three queries by itself does not guarantee relevance, completeness, or `success` eligibility.
 
-保持既有节点编号不变，别名合并须记录对齐依据，跨文献冲突双边保留——将 `merge_report` 的四类变动清单（`added`/`merged`/`conflicts`）写入 `change_records`。
+A validated build emits:
 
-## 阶段 4：成果交付（必须完成）
+- `graph.json`, `graph.graphml`, and `graph.md`: complete graph data and human-readable exports;
+- `query-results.json` and `query-results.md`: all executed queries alongside evidence-bearing subgraphs;
+- `validation.json`: entity/edge counts, warnings/errors, and executed-query tally;
+- `final-validation.json`: checks covering original-contract fields/types, case identity, run status consistency, and query ID exposure.
 
-`/app/output/` 目录下应包含：`graph.json`、四格式导出文件、`queries.json`/`answers.json`、`validate.json`、`merge_report.json`（若有）及 `result.json`（含 `case_id`、`output_contract`、`status`、`uncertainty` 与 `change_records`）。
+`result.json` is still mandatory alongside these exports. Only report `success` once all required materials have been inspected, coverage requirements are satisfied, every substantive node and edge passes quote/index checks, at least three queries executed cleanly, and no required deliverable remains open. Otherwise record `partial`, `unable_to_judge`, or the exact contract-prescribed status and spell out each missing file, unreadable paragraph, unresolved alignment, or unsupported claim.
 
-**预算兜底**：若请求额度耗尽，应交付已完成抽取和校验的部分图谱，设置 `status: "partial"`，并将未覆盖到的文献列入 `uncertainty`。
-
-## 失败自查清单
-
-- [ ] 每个节点名称或别名是否均在其 `source_doc` 中真实出现？每条边的证据是否逐字命中原文？
-- [ ] 所有关系词是否均来自受控词表？是否杜绝了共现建边？
-- [ ] 所有别名合并是否均有据可查？同名异物对象是否保持分离？
-- [ ] 跨文献冲突是否做到双边保留并记入冲突清单？
-- [ ] 四种查询模板是否均配有具体示例及证据？未命中的查询是否注明原因？
-- [ ] 增量更新过程是否完整保留了既有编号？
+Prior to completion, double-check that both paper identities are accurate, both carry supporting evidence, all quotations match contiguously, no source conditions were blended, all three query responses retain subgraphs, and change logs accurately reflect actions actually taken. Summarize run status, output file paths, node/edge/query totals, and explicit limitations in your final reply.
